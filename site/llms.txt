@@ -9,6 +9,18 @@ The instructions are one document. An agent reads it inside the repository it ha
 - [harden-ci instructions](https://harden-ci.secmy.app/README.md): the full document as plain Markdown - the working rules, 16 audit steps, the report format and the fixing stage
 - [Full text in one file](https://harden-ci.secmy.app/llms-full.txt): the same document, for tools that look for llms-full.txt
 
+## Examples
+
+Ready files for step 8 (personal data and payment data scanning). Copy them into the repository you fix, then adapt them
+
+- [Betterleaks PII block profile](https://harden-ci.secmy.app/examples/pii/betterleaks-pii-block.toml): strict Betterleaks v2 rules with checksums for card numbers, IBANs and national IDs; a finding fails the pull request
+- [Betterleaks PII warn profile](https://harden-ci.secmy.app/examples/pii/betterleaks-pii-warn.toml): noisy rules for emails, phone numbers, names, addresses and data exports; findings are warnings
+- [GitHub Actions jobs](https://harden-ci.secmy.app/examples/pii/github-pii-scan.yml): the pull request jobs and the full history audit, pinned by SHA and digest
+- [GitLab CI jobs](https://harden-ci.secmy.app/examples/pii/gitlab-pii-scan.yml): the same jobs for merge requests and scheduled pipelines
+- [Report filter](https://harden-ci.secmy.app/examples/pii/pii-report-filter.awk): keeps only the rule, file, line and commit of each finding, so that commit messages, authors and value hashes do not get into CI logs
+- [Presidio script](https://harden-ci.secmy.app/examples/pii/presidio_pii_scan.py): optional Tier 2 scan for names (NER) and checksum-validated IDs in added lines
+- [Presidio lock file](https://harden-ci.secmy.app/examples/pii/presidio-requirements.txt): every package of the Presidio script pinned by hash, generated from [presidio-requirements.in](https://harden-ci.secmy.app/examples/pii/presidio-requirements.in)
+
 ## Contributing
 
 - [AGENTS.md](https://harden-ci.secmy.app/AGENTS.md): how to build, check and change harden-ci itself, for agents that edit its repository

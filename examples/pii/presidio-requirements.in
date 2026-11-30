@@ -1,0 +1,19 @@
+# harden-ci example: top-level packages for presidio_pii_scan.py. Optional Tier 2
+# Source: https://harden-ci.secmy.app/
+#
+# Do not install from this file. Install from presidio-requirements.txt, which pins every
+# package, including transitive ones, by version and hash. The lock is made for Linux
+# x86_64 and Python 3.12: wheels for another platform are not in it, so a runner on arm64,
+# macOS or Windows needs its own lock:
+#   python -m pip install --require-hashes --no-deps --only-binary=:all: -r presidio-requirements.txt
+#
+# To update: pick versions that are at least 7 days old, then generate the lock again
+# with the date 7 days before today and the Python version and platform of your CI:
+#   uv pip compile presidio-requirements.in --generate-hashes --python-version 3.12 \
+#     --python-platform x86_64-manylinux_2_28 --exclude-newer <YYYY-MM-DD>T00:00:00Z \
+#     --emit-index-url -o presidio-requirements.txt
+#
+# presidio-analyzer: https://github.com/data-privacy-stack/presidio (moved from microsoft/presidio)
+# en_core_web_md: the spaCy English model (33 MB). en_core_web_lg is more accurate and 400 MB
+presidio-analyzer==2.2.366
+en-core-web-md @ https://github.com/explosion/spacy-models/releases/download/en_core_web_md-3.8.0/en_core_web_md-3.8.0-py3-none-any.whl

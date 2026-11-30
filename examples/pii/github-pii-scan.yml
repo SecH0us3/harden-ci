@@ -1,0 +1,166 @@
+# harden-ci example: personal data (PII) and payment data (PCI) scanning for GitHub Actions
+# Source: https://harden-ci.secmy.app/ (step 8, "Personal data (PII) and payment data")
+#
+# How to use
+#   1. Copy this file to .github/workflows/pii-scan.yml
+#   2. Copy betterleaks-pii-block.toml and betterleaks-pii-warn.toml to ci/pii/ (keep the
+#      file names: the configs exclude themselves by name). For the optional Presidio job,
+#      also copy presidio_pii_scan.py and presidio-requirements.txt to ci/pii/
+#   3. Replace every pinned version below with the current one: a release at least 7 days
+#      old, the image digest read from the registry and the action SHA read from GitHub
+#      (harden-ci, "Rules for specific recommendations"). The pins here were checked on
+#      2026-11-30 and get old
+#   4. Make "PII (block)" a required status check of the main branch. Do not make
+#      "PII (warn)" or "PII names (Presidio)" required: they only warn
+#
+# Jobs
+#   pii-block    every PR: the commits of the PR with the strict profile, plus the files of
+#                the checked-out tree for database files. Fails the PR on a finding
+#   pii-warn     every PR: the same commits with the noisy profile. Shows a warning, never fails
+#   pii-names    every PR, optional: Presidio NER for names and checksum-validated IDs in the
+#                added lines. Delete the job if you do not need it
+#   pii-history  every week and on demand: all branches, tags and commit messages of the full
+#                history. A finding there means the data is already published in git
+#
+# Safety
+#   - --redact replaces the found value. --jsonl --output - prints findings as JSON lines with
+#     the rule, file, line and commit, but without the text of the line: the human-readable
+#     output prints the whole line, and other personal data on that line would stay visible
+#   - Betterleaks runs with --network none and a read-only mount: it needs neither network nor write access
+#   - no ${{ }} expression with pull request data is used inside run:. Values go through env
+#   - the token is read-only and the checkout does not keep credentials
+
+name: PII scan
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same pull request cancels the scan of the previous one
+concurrency:
+  group: pii-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The official Betterleaks image, see https://github.com/betterleaks/betterleaks. These configs need v2
+  BETTERLEAKS_IMAGE: ghcr.io/betterleaks/betterleaks:v2.0.0-rc.9@sha256:4258956e745465a9a0a8b71157d30ae9492d58a683934a69e432616f7f166daf
+
+jobs:
+  pii-block:
+    name: PII (block)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the commits of this pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >
+          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE"
+          git /repo --config /repo/ci/pii/betterleaks-pii-block.toml
+          --revision "$BASE_SHA..HEAD"
+          --redact --jsonl --output - --no-banner
+
+      # In git mode Betterleaks reads text patches and skips binary files, so a binary
+      # database file is found by a scan of the checked-out files
+      - name: Look for database files in the checked-out tree
+        if: ${{ !cancelled() }}
+        run: >
+          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE"
+          fs /repo --config /repo/ci/pii/betterleaks-pii-block.toml
+          --isolate-rule pii-database-file
+          --redact --jsonl --output - --no-banner
+
+  pii-warn:
+    name: PII (warn)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Exit code 3 means findings: show a warning and pass. Any other error still fails the job
+      - name: Scan the commits of this pull request with the warn profile
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
+            git /repo --config /repo/ci/pii/betterleaks-pii-warn.toml \
+            --revision "$BASE_SHA..HEAD" \
+            --redact --jsonl --output - --no-banner --exit-code 3
+          rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning title=Possible personal data::The warn profile found possible personal data. Values are redacted. See the rule, file and line in the log of this step"
+            exit 0
+          fi
+          exit "$rc"
+
+  pii-names:
+    name: PII names (Presidio)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      # Every package, transitive ones and the spaCy model included, is pinned by hash
+      - name: Install Presidio
+        run: >
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps
+          --only-binary=:all: -r ci/pii/presidio-requirements.txt
+
+      # Fails on checksum-validated IDs and card numbers. Names, emails and phone numbers are warnings
+      - name: Analyze the lines added by this pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -I ci/pii/presidio_pii_scan.py --base "$BASE_SHA" --head HEAD
+
+  pii-history:
+    name: PII (full history)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # fetch-depth: 0 fetches every branch and tag. Betterleaks scans all of them
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the full history
+        run: >
+          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE"
+          git /repo --config /repo/ci/pii/betterleaks-pii-block.toml
+          --include=merges,commit-messages,tag-messages
+          --redact --jsonl --output - --no-banner
+
+      - name: List database files that were ever committed
+        if: ${{ !cancelled() }}
+        run: |
+          found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db|dump|bak|mdb|accdb)$' | sort -u || true)"
+          if [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            echo "::error title=Database files in the git history::These files were committed at some point. Check what they hold"
+            exit 1
+          fi

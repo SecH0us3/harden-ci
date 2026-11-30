@@ -1,0 +1,659 @@
+# harden-ci example: Betterleaks v2 rules for personal data (PII) and payment data (PCI)
+# Profile: BLOCK. A finding fails the pull request. Source: https://harden-ci.secmy.app/
+#
+# Where it fits
+#   - Step 8 of harden-ci ("Personal data (PII) and payment data")
+#   - This file does not extend the default Betterleaks rules. It does not replace the
+#     secret scanning job: run both
+#   - betterleaks-pii-warn.toml holds the rules that are too noisy to block. Run it as a
+#     non-blocking job next to this one. The two files do not repeat each other
+#
+# Requirements (checked against the Betterleaks v2 docs, docs/config.md and docs/v2_migration.md)
+#   - Betterleaks v2. In v2 the config is never loaded from the repository by itself:
+#     pass it with --config or BETTERLEAKS_CONFIG
+#   - v2 has no allowlist and no entropy keys: every exclusion below is an Expr
+#     `prefilter` (skips whole files) or `filter` (drops one finding, returns true to drop)
+#   - Regexes run on RE2 (the CLI default): no lookahead, lookbehind or backreferences.
+#     Checksums are computed in the filters instead
+#   - Always scan with --redact, so that found values do not get into CI logs
+#
+# How to check this file and run it
+#   betterleaks config check ci/pii/betterleaks-pii-block.toml      # compiles and runs [[rules.tests]]
+#   betterleaks git . --config ci/pii/betterleaks-pii-block.toml --revision "$BASE..HEAD" --redact
+#   betterleaks git . --config ci/pii/betterleaks-pii-block.toml --redact   # the full history
+#
+# Which rules are here
+#   A rule blocks only when a match is very likely real:
+#   - a format with a checksum or a strict structure: card numbers with separators, IBAN,
+#     Spanish DNI/NIE, Italian codice fiscale, German pension insurance number, database files
+#   - or a number with a context keyword on the same line, plus a checksum where the ID has one:
+#     card numbers without separators, CVV, US SSN and ITIN, German tax ID, French NIR,
+#     UK NINO, Polish PESEL, Dutch BSN, Swedish personnummer
+#
+# How to suppress a false positive
+#   - one line: add `betterleaks:allow` to the line with the reason, for example
+#     `# betterleaks:allow - synthetic value for the payment form test`. The reviewer checks the reason
+#   - a file that must stay (for example a reviewed fixture): add a narrow path to `prefilter`
+#     with a comment. Do not exclude whole folders such as tests/: real data often ends up in fixtures
+#   - a test value used in many places: add it to the list in the global `filter`
+#
+# The [[rules.tests]] below use synthetic values made for this file: random numbers with a
+# valid or a broken checksum. They do not belong to anyone. They are the reason why this file
+# excludes itself in `prefilter`. Keep the file name, or change that line too
+
+title = "harden-ci PII and PCI rules - block profile"
+minVersion = "2.0.0-rc.1"
+
+prefilter = '''
+matchesAny(attributes["path"], [
+  // This file and the warn profile: their rule tests contain synthetic values on purpose
+  `(?:^|/)betterleaks-pii-(?:block|warn)\.toml$`,
+  // Git internals, when a folder is scanned with `fs`
+  `(?:^|/)\.git/`,
+  // Dependencies and build output
+  `(?:^|/)(?:node_modules|vendor|bower_components|\.venv|venv|dist|build|target|bin|obj)/`,
+  // Lock files: hashes and versions, no personal data
+  `(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|deno\.lock|go\.sum|go\.work\.sum|Cargo\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|Gemfile\.lock|composer\.lock|packages\.lock\.json|gradle\.lockfile|\.terraform\.lock\.hcl)$`,
+  // Media, fonts and compiled files. Archives are not excluded: a dump can hide in one
+  `(?i)\.(?:png|jpe?g|gif|bmp|ico|webp|avif|tiff?|svg|psd|mp3|mp4|m4a|wav|ogg|flac|avi|mov|webm|mkv|woff2?|ttf|otf|eot)$`,
+  `(?i)\.(?:exe|dll|so|dylib|class|pyc|pyo|o|a|lib|wasm|min\.js|min\.css|map)$`,
+])
+'''
+
+# Values that look real but are published for testing. Add the test values of your own
+# payment provider here. The comparison ignores spaces, dashes and dots
+filter = '''
+let v = upper(replace(replace(replace(finding.secret, " ", ""), "-", ""), ".", ""));
+v in [
+  // Test card numbers published by payment providers and card networks
+  "4242424242424242", "4000056655665556", "4111111111111111", "4012888888881881",
+  "4000000000000002", "4000000000009995", "4000000000000069", "4000002500003155",
+  "5555555555554444", "2223003122003222", "5200828282828210", "5105105105105100",
+  "378282246310005", "371449635398431", "6011111111111117", "6011000990139424",
+  "3056930009020004", "36227206271667", "3566002020360505", "6200000000000005",
+  // IBAN examples from the SWIFT IBAN registry and from bank documentation
+  "DE89370400440532013000", "GB82WEST12345698765432", "GB29NWBK60161331926819",
+  "FR1420041010050500013M02606", "NL91ABNA0417164300", "ES9121000418450200051332",
+  "IT60X0542811101000000123456", "BE68539007547034", "CH9300762011623852957",
+  "AT611904300234573201", "PL61109010140000071219812874", "SE4550000000058398257466",
+  "NO9386011117947", "DK5000400440116243", "FI2112345600000785",
+  // Sample national IDs printed in official documentation
+  "078051120", "219099999", "123456789", "AB123456C", "12345678Z", "X1234567L",
+  "RSSMRA85T10A562S", "44051401359", "111222333", "123456782", "1212121212",
+  "121212121212"
+]
+'''
+
+# ---------------------------------------------------------------------------
+# Payment data (PCI)
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "pci-card-number"
+description = "Payment card number (PAN) written with spaces or dashes, with a valid card network prefix and Luhn checksum"
+confidence = "high"
+tags = ["pii", "pci", "block"]
+regex = '''\b(\d{4}(?:[ -]\d{4}){3}(?:[ -]\d{3})?|3[47]\d{2}[ -]\d{6}[ -]\d{5}|3[0689]\d{2}[ -]\d{6}[ -]\d{4})\b'''
+filter = '''
+let d = replace(replace(finding.secret, " ", ""), "-", "");
+let n = len(d);
+let luhn = reduce(0..(n - 1), #acc + (let x = int(d[n - 1 - #:n - #]) * (# % 2 == 1 ? 2 : 1); x > 9 ? x - 9 : x), 0);
+// Mixed separators ("1234 5678-...") are not how card numbers are written
+!matchesAny(finding.secret, [`^[0-9 ]+$`, `^[0-9-]+$`]) ||
+luhn % 10 != 0 ||
+// Visa, Mastercard, American Express, Discover, UnionPay, Mir, JCB, Diners Club
+!matchesAny(d, [
+  `^4(?:\d{12}|\d{15}|\d{18})$`,
+  `^(?:5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)\d{12}$`,
+  `^3[47]\d{13}$`,
+  `^(?:6011|65\d{2}|64[4-9]\d)\d{12,15}$`,
+  `^62\d{14,17}$`,
+  `^220[0-4]\d{12,15}$`,
+  `^35(?:2[89]|[3-8]\d)\d{12,15}$`,
+  `^3(?:0[0-5]|[689]\d)\d{11,16}$`,
+])
+'''
+
+[[rules.tests]]
+name = "visa with spaces"
+input = 'card = "4290 5541 2403 1359"'
+expect = [{ secret = "4290 5541 2403 1359" }]
+
+[[rules.tests]]
+name = "mastercard 2-series with dashes"
+input = "2720-2133-5149-4491"
+expect = [{ secret = "2720-2133-5149-4491" }]
+
+[[rules.tests]]
+name = "amex 4-6-5"
+input = "amex: 3721 947852 40509"
+expect = [{ secret = "3721 947852 40509" }]
+
+[[rules.tests]]
+name = "mir with spaces"
+input = "2202 1843 2032 5354"
+expect = [{ secret = "2202 1843 2032 5354" }]
+
+[[rules.tests]]
+name = "broken luhn checksum"
+input = "4290 5541 2403 1350"
+expect = []
+
+[[rules.tests]]
+name = "published test card"
+input = "4242 4242 4242 4242"
+expect = []
+
+[[rules.tests]]
+name = "valid luhn but no card network prefix"
+input = "9999 9999 9999 9995"
+expect = []
+
+[[rules.tests]]
+name = "mixed separators"
+input = "4290 5541-2403 1359"
+expect = []
+
+[[rules]]
+id = "pci-card-number-in-context"
+description = "Payment card number (PAN) without separators next to a card keyword, with a valid prefix and Luhn checksum"
+confidence = "high"
+tags = ["pii", "pci", "block"]
+keywords = ["card", "pan", "visa", "mastercard", "amex", "credit", "debit", "cc_num", "ccnum", "ccn"]
+regex = '''(?i)(?:card|(?:\b|_)pan(?:\b|_)|visa|mastercard|amex|credit|debit|(?:\b|_)cc_?num|(?:\b|_)ccn\b)[^0-9\n]{0,40}\b(\d{13,19})\b'''
+filter = '''
+let d = finding.secret;
+let n = len(d);
+let luhn = reduce(0..(n - 1), #acc + (let x = int(d[n - 1 - #:n - #]) * (# % 2 == 1 ? 2 : 1); x > 9 ? x - 9 : x), 0);
+luhn % 10 != 0 ||
+!matchesAny(d, [
+  `^4(?:\d{12}|\d{15}|\d{18})$`,
+  `^(?:5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)\d{12}$`,
+  `^3[47]\d{13}$`,
+  `^(?:6011|65\d{2}|64[4-9]\d)\d{12,15}$`,
+  `^62\d{14,17}$`,
+  `^220[0-4]\d{12,15}$`,
+  `^35(?:2[89]|[3-8]\d)\d{12,15}$`,
+  `^3(?:0[0-5]|[689]\d)\d{11,16}$`,
+])
+'''
+
+[[rules.tests]]
+name = "json card number"
+input = '{"card_number": "5364198990136534"}'
+expect = [{ secret = "5364198990136534" }]
+
+[[rules.tests]]
+name = "discover after a keyword"
+input = "cc_num=6011878362821632"
+expect = [{ secret = "6011878362821632" }]
+
+[[rules.tests]]
+name = "unionpay 16 digits"
+input = "credit card: 6210167924397532"
+expect = [{ secret = "6210167924397532" }]
+
+[[rules.tests]]
+name = "visa 19 digits"
+input = "pan: 4064043767677576170"
+expect = [{ secret = "4064043767677576170" }]
+
+[[rules.tests]]
+name = "no keyword"
+input = "order_id = 4290554124031359"
+expect = []
+
+[[rules.tests]]
+name = "published test card"
+input = "card_number: 4111111111111111"
+expect = []
+
+[[rules]]
+id = "pci-card-security-code"
+description = "Card security code (CVV, CVC) assigned to a field. PCI DSS forbids storing it at all"
+confidence = "high"
+tags = ["pii", "pci", "block"]
+keywords = ["cvv", "cvc", "cvn", "security_code", "securitycode", "card_verification", "cardverification"]
+regex = '''(?i)(?:cvv2?|cvc2?|cvn|card_?security_?code|card_?verification_?(?:code|value))\w*["']?\s*[:=]\s*["']?(\d{3,4})(?:\b|$)'''
+filter = '''
+finding.secret in ["123", "1234", "321", "4321"] ||
+matchesAny(finding.secret, [`^(?:0+|1+|2+|3+|4+|5+|6+|7+|8+|9+)$`])
+'''
+
+[[rules.tests]]
+name = "json cvv"
+input = '{"cvv": "381"}'
+expect = [{ secret = "381" }]
+
+[[rules.tests]]
+name = "cvc2 assignment"
+input = "card_cvc2 = 7302"
+expect = [{ secret = "7302" }]
+
+[[rules.tests]]
+name = "placeholder value"
+input = "cvv: 123"
+expect = []
+
+[[rules.tests]]
+name = "repeated digits"
+input = "cvc=000"
+expect = []
+
+[[rules]]
+id = "pci-iban"
+description = "IBAN with a country code from the SWIFT IBAN registry, the right length for that country and a valid ISO 7064 mod 97 checksum"
+confidence = "high"
+tags = ["pii", "pci", "block"]
+regex = '''\b([A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?)\b'''
+# Lengths from the SWIFT IBAN registry, release 101. Update the map when the registry adds a country
+filter = '''
+let v = replace(finding.secret, " ", "");
+let lengths = {
+  "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22,
+  "BI": 27, "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27,
+  "DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FK": 18, "FO": 18, "FR": 27,
+  "GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HN": 28, "HR": 21, "HU": 28,
+  "IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30, "KZ": 20, "LB": 28,
+  "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21, "LY": 25, "MC": 27, "MD": 24, "ME": 22,
+  "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30, "NI": 28, "NL": 18, "NO": 15, "OM": 23,
+  "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33, "SA": 24,
+  "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28,
+  "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30
+};
+let cc = v[0:2];
+let r = v[4:] + v[0:4];
+let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+!(cc in lengths) || len(v) != lengths[cc] ||
+reduce(0..(len(r) - 1), (let k = indexOf(alphabet, r[#:# + 1]); k < 10 ? (#acc * 10 + k) % 97 : (#acc * 100 + k) % 97), 0) != 1
+'''
+
+[[rules.tests]]
+name = "german iban in print format"
+input = "IBAN: DE43 2537 9530 4584 2499 13"
+expect = [{ secret = "DE43 2537 9530 4584 2499 13" }]
+
+[[rules.tests]]
+name = "french iban with a letter in the account"
+input = "iban=FR313370351873A023097367964"
+expect = [{ secret = "FR313370351873A023097367964" }]
+
+[[rules.tests]]
+name = "british iban"
+input = "GB68NWBK76386903865848"
+expect = [{ secret = "GB68NWBK76386903865848" }]
+
+[[rules.tests]]
+name = "dutch iban"
+input = "rekening NL49 ABNA 7062 9565 14"
+expect = [{ secret = "NL49 ABNA 7062 9565 14" }]
+
+[[rules.tests]]
+name = "broken checksum"
+input = "DE44253795304584249913"
+expect = []
+
+[[rules.tests]]
+name = "registry example"
+input = "DE89 3704 0044 0532 0130 00"
+expect = []
+
+[[rules.tests]]
+name = "unknown country code"
+input = "QQ43253795304584249913"
+expect = []
+
+# ---------------------------------------------------------------------------
+# National IDs. Strict formats with a checksum do not need a keyword
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "pii-es-dni-nie"
+description = "Spanish DNI or NIE with a valid mod 23 control letter"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+regex = '''\b((?:\d{8}|[XYZ]\d{7})-?[TRWAGMYFPDXBNJZSQVHLCKE])\b'''
+filter = '''
+let v = replace(finding.secret, "-", "");
+let num = replace(replace(replace(v[0:8], "X", "0"), "Y", "1"), "Z", "2");
+let letters = "TRWAGMYFPDXBNJZSQVHLCKE";
+let k = int(num) % 23;
+int(num) == 0 || v[8:9] != letters[k:k + 1]
+'''
+
+[[rules.tests]]
+name = "dni"
+input = "dni: 13547266J"
+expect = [{ secret = "13547266J" }]
+
+[[rules.tests]]
+name = "nie with a dash"
+input = "Y6906518-T"
+expect = [{ secret = "Y6906518-T" }]
+
+[[rules.tests]]
+name = "wrong control letter"
+input = "13547266Z"
+expect = []
+
+[[rules.tests]]
+name = "documentation example"
+input = "12345678Z"
+expect = []
+
+[[rules]]
+id = "pii-it-codice-fiscale"
+description = "Italian codice fiscale with a valid control character"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+regex = '''\b([A-Z]{6}\d{2}[ABCDEHLMPRST]\d{2}[A-Z]\d{3}[A-Z])\b'''
+filter = '''
+let v = finding.secret;
+let odd = {
+  "0": 1, "1": 0, "2": 5, "3": 7, "4": 9, "5": 13, "6": 15, "7": 17, "8": 19, "9": 21,
+  "A": 1, "B": 0, "C": 5, "D": 7, "E": 9, "F": 13, "G": 15, "H": 17, "I": 19, "J": 21,
+  "K": 2, "L": 4, "M": 18, "N": 20, "O": 11, "P": 3, "Q": 6, "R": 8, "S": 12, "T": 14,
+  "U": 16, "V": 10, "W": 22, "X": 25, "Y": 24, "Z": 23
+};
+let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+let t = reduce(0..14, #acc + (# % 2 == 0 ? odd[v[#:# + 1]] : (let k = indexOf(alphabet, v[#:# + 1]); k < 10 ? k : k - 10)), 0);
+v[15:16] != "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[t % 26:t % 26 + 1]
+'''
+
+[[rules.tests]]
+name = "codice fiscale"
+input = 'codice_fiscale = "RKVDSC29T17T404Y"'
+expect = [{ secret = "RKVDSC29T17T404Y" }]
+
+[[rules.tests]]
+name = "wrong control character"
+input = "RKVDSC29T17T404Z"
+expect = []
+
+[[rules]]
+id = "pii-de-pension-insurance-number"
+description = "German pension insurance number (Rentenversicherungsnummer) with a valid birth date and check digit"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+regex = '''\b(\d{2} ?(?:0[1-9]|[12]\d|3[01]|5[1-9]|[67]\d|8[01])(?:0[1-9]|1[0-2])\d{2} ?[A-Z] ?\d{2} ?\d)\b'''
+filter = '''
+let v = replace(finding.secret, " ", "");
+let l = indexOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ", v[8:9]) + 1;
+let e = v[0:8] + (l < 10 ? "0" : "") + string(l) + v[9:11];
+let w = [2, 1, 2, 5, 7, 1, 2, 1, 2, 1, 2, 1];
+let t = reduce(0..11, (let p = int(e[#:# + 1]) * w[#]; #acc + int(p / 10) + p % 10), 0);
+t % 10 != int(v[11:12])
+'''
+
+[[rules.tests]]
+name = "pension insurance number"
+input = "svnr: 33161202E204"
+expect = [{ secret = "33161202E204" }]
+
+[[rules.tests]]
+name = "wrong check digit"
+input = "33161202E205"
+expect = []
+
+# ---------------------------------------------------------------------------
+# National IDs that are plain numbers: a keyword must be on the same line
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "pii-us-ssn"
+description = "US Social Security number next to an SSN keyword, outside the ranges the SSA never issues"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["ssn", "social security", "social_security", "social-security", "socialsecurity", "ss_num", "ssnum"]
+regex = '''(?i)(?:(?:\b|_)ssn|social[ _-]?security|(?:\b|_)ss_?num)\w*[^0-9\n]{0,25}\b(\d{3}-\d{2}-\d{4}|\d{3} \d{2} \d{4}|\d{9})\b'''
+filter = '''
+let d = replace(replace(finding.secret, "-", ""), " ", "");
+d[0:3] in ["000", "666"] || d[0:1] == "9" || d[3:5] == "00" || d[5:9] == "0000"
+'''
+
+[[rules.tests]]
+name = "ssn with dashes"
+input = 'customer.ssn = "655-59-9156"'
+expect = [{ secret = "655-59-9156" }]
+
+[[rules.tests]]
+name = "ssn without dashes"
+input = "social_security_number: 655599156"
+expect = [{ secret = "655599156" }]
+
+[[rules.tests]]
+name = "area that is never issued"
+input = "ssn: 666-59-9156"
+expect = []
+
+[[rules.tests]]
+name = "documentation example"
+input = "ssn: 078-05-1120"
+expect = []
+
+[[rules.tests]]
+name = "no keyword"
+input = "ticket 655-59-9156"
+expect = []
+
+[[rules]]
+id = "pii-us-itin"
+description = "US Individual Taxpayer Identification Number next to a tax keyword, with a group from the IRS ranges"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["itin", "taxpayer", "tax_id", "tax id", "tax-id", "taxid", "tin"]
+regex = '''(?i)(?:(?:\b|_)itin|taxpayer|tax[ _-]?id|(?:\b|_)tin\b)\w*[^0-9\n]{0,25}\b(9\d{2}-\d{2}-\d{4}|9\d{2} \d{2} \d{4}|9\d{8})\b'''
+filter = '''
+let d = replace(replace(finding.secret, "-", ""), " ", "");
+let g = int(d[3:5]);
+!((g >= 50 && g <= 65) || (g >= 70 && g <= 88) || (g >= 90 && g <= 92) || g >= 94)
+'''
+
+[[rules.tests]]
+name = "itin"
+input = "itin: 941-78-4334"
+expect = [{ secret = "941-78-4334" }]
+
+[[rules.tests]]
+name = "group outside the IRS ranges"
+input = "itin: 941-45-4334"
+expect = []
+
+[[rules]]
+id = "pii-de-tax-id"
+description = "German tax ID (Steuer-IdNr) next to a tax keyword, with a valid ISO 7064 mod 11,10 check digit"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["steuer", "idnr", "tax_id", "tax id", "tax-id", "taxid", "tin"]
+regex = '''(?i)(?:steuer[ _-]?id|steueridentifikationsnummer|identifikationsnummer|(?:\b|_)idnr|tax[ _-]?id|(?:\b|_)tin\b)\w*[^0-9\n]{0,25}\b([1-9]\d{10}|[1-9]\d \d{3} \d{3} \d{3})\b'''
+filter = '''
+let v = replace(finding.secret, " ", "");
+let head = v[0:10];
+let p = reduce(0..9, (let s = (int(head[#:# + 1]) + #acc) % 10; ((s == 0 ? 10 : s) * 2) % 11), 10);
+let c = 11 - p;
+// Since 2016 no digit appears more than three times in the first ten
+any(0..9, len(head) - len(replace(head, string(#), "")) > 3) ||
+(c == 10 ? 0 : c) != int(v[10:11])
+'''
+
+[[rules.tests]]
+name = "steuer-id"
+input = "steuer_id: 78975909104"
+expect = [{ secret = "78975909104" }]
+
+[[rules.tests]]
+name = "steuer-id with spaces"
+input = "Steuer-ID 78 975 909 104"
+expect = [{ secret = "78 975 909 104" }]
+
+[[rules.tests]]
+name = "wrong check digit"
+input = "steuer_id: 78975909105"
+expect = []
+
+[[rules]]
+id = "pii-fr-nir"
+description = "French social security number (NIR, numero INSEE) next to a keyword, with a valid key"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["nir", "insee", "securite", "sécurité", "secu", "sécu"]
+regex = '''(?i)(?:(?:\b|_)nir\b|insee|s[ée]curit[ée][ _-]?sociale|(?:\b|_)s[ée]cu\b|num[ée]ro[ _-]?(?:de[ _-]?)?s[ée]cu)\w*[^0-9\n]{0,25}\b([12] ?\d{2} ?(?:0[1-9]|1[0-2]|[2-9]\d) ?(?:\d{2}|2[AB]) ?\d{3} ?\d{3} ?\d{2})\b'''
+filter = '''
+let v = replace(finding.secret, " ", "");
+let dept = v[5:7];
+// Corsica: 2A and 2B count as 19 and 18
+let num = v[0:5] + (dept == "2A" ? "19" : (dept == "2B" ? "18" : dept)) + v[7:13];
+97 - int(num) % 97 != int(v[13:15])
+'''
+
+[[rules.tests]]
+name = "nir"
+input = "numero_secu: 133017562043089"
+expect = [{ secret = "133017562043089" }]
+
+[[rules.tests]]
+name = "nir with spaces"
+input = "NIR 1 33 01 75 620 430 89"
+expect = [{ secret = "1 33 01 75 620 430 89" }]
+
+[[rules.tests]]
+name = "wrong key"
+input = "nir: 133017562043090"
+expect = []
+
+[[rules]]
+id = "pii-uk-nino"
+description = "UK National Insurance number next to a keyword, without the prefixes that are never issued"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["nino", "national insurance", "national_insurance", "nationalinsurance", "ni_number", "ni number", "ni_no"]
+regex = '''(?i)(?:(?:\b|_)nino\b|national[ _-]?insurance|(?:\b|_)ni[ _-]?(?:number|no|num)\b)[^\n]{0,30}?\b((?-i:[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z] ?\d{2} ?\d{2} ?\d{2} ?[A-D]))\b'''
+filter = '''
+replace(finding.secret, " ", "")[0:2] in ["BG", "GB", "NK", "KN", "TN", "NT", "ZZ"]
+'''
+
+[[rules.tests]]
+name = "nino"
+input = "national_insurance_number: JG601824B"
+expect = [{ secret = "JG601824B" }]
+
+[[rules.tests]]
+name = "nino with spaces"
+input = "NINO is JG 60 18 24 B"
+expect = [{ secret = "JG 60 18 24 B" }]
+
+[[rules.tests]]
+name = "prefix that is never issued"
+input = "nino: GB601824B"
+expect = []
+
+[[rules]]
+id = "pii-pl-pesel"
+description = "Polish PESEL next to a keyword, with a valid birth month and check digit"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["pesel"]
+regex = '''(?i)pesel\w*[^0-9\n]{0,25}\b(\d{11})\b'''
+filter = '''
+let v = finding.secret;
+let w = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3];
+let t = reduce(0..9, #acc + int(v[#:# + 1]) * w[#], 0);
+// The month carries the century: 01-12, 21-32, 41-52, 61-72, 81-92
+int(v[2:4]) % 20 < 1 || int(v[2:4]) % 20 > 12 ||
+(10 - t % 10) % 10 != int(v[10:11])
+'''
+
+[[rules.tests]]
+name = "pesel"
+input = "pesel: 97081325870"
+expect = [{ secret = "97081325870" }]
+
+[[rules.tests]]
+name = "wrong check digit"
+input = "pesel: 97081325871"
+expect = []
+
+[[rules.tests]]
+name = "documentation example"
+input = "pesel: 44051401359"
+expect = []
+
+[[rules]]
+id = "pii-nl-bsn"
+description = "Dutch citizen service number (BSN) next to a keyword, passing the 11-proof"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["bsn", "burgerservicenummer", "burger service", "sofinummer", "sofi"]
+regex = '''(?i)(?:(?:\b|_)bsn\b|burger[ _-]?service[ _-]?nummer|sofi[ _-]?nummer)\w*[^0-9\n]{0,25}\b(\d{9}|\d{4}\.\d{2}\.\d{3}|\d{3} \d{3} \d{3})\b'''
+filter = '''
+let v = replace(replace(finding.secret, ".", ""), " ", "");
+let t = reduce(0..7, #acc + int(v[#:# + 1]) * (9 - #), 0) - int(v[8:9]);
+t % 11 != 0 || int(v) == 0
+'''
+
+[[rules.tests]]
+name = "bsn"
+input = "bsn: 151841937"
+expect = [{ secret = "151841937" }]
+
+[[rules.tests]]
+name = "fails the 11-proof"
+input = "bsn: 151841938"
+expect = []
+
+[[rules]]
+id = "pii-se-personnummer"
+description = "Swedish personal identity number (personnummer, samordningsnummer) next to a keyword, with a valid date and Luhn checksum"
+confidence = "high"
+tags = ["pii", "national-id", "block"]
+keywords = ["personnummer", "personnr", "person_nr", "person-nr", "pnr", "samordningsnummer"]
+regex = '''(?i)(?:personnummer|person[ _-]?nr|(?:\b|_)pnr\b|samordningsnummer)\w*[^0-9\n]{0,25}\b((?:19|20)?\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]|6[1-9]|[78]\d|9[01])[-+]?\d{4})\b'''
+filter = '''
+let a = replace(replace(finding.secret, "-", ""), "+", "");
+let d = a[len(a) - 10:];
+let luhn = reduce(0..9, #acc + (let x = int(d[9 - #:10 - #]) * (# % 2 == 1 ? 2 : 1); x > 9 ? x - 9 : x), 0);
+luhn % 10 != 0
+'''
+
+[[rules.tests]]
+name = "personnummer"
+input = "personnummer: 960122-5643"
+expect = [{ secret = "960122-5643" }]
+
+[[rules.tests]]
+name = "personnummer with century"
+input = "pnr=19960122-5643"
+expect = [{ secret = "19960122-5643" }]
+
+[[rules.tests]]
+name = "wrong check digit"
+input = "personnummer: 960122-5644"
+expect = []
+
+[[rules.tests]]
+name = "test number from the tax agency"
+input = "personnummer: 121212-1212"
+expect = []
+
+# ---------------------------------------------------------------------------
+# Database files that must not be in a repository
+# ---------------------------------------------------------------------------
+
+[[rules]]
+id = "pii-database-file"
+description = "Database file or dump committed to the repository. It can hold customer records"
+confidence = "high"
+tags = ["pii", "file", "block"]
+path = '''(?i)\.(?:sqlite3?|db|dump|bak|mdb|accdb)$'''
+
+[[rules.tests]]
+name = "sqlite file"
+input = "SQLite format 3"
+attributes = { path = "backup/customers.sqlite" }
+expect = [{ secret = "" }]
+
+[[rules.tests]]
+name = "ordinary file"
+input = "SQLite format 3"
+attributes = { path = "docs/storage.md" }
+expect = []

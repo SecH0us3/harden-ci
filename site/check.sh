@@ -79,4 +79,35 @@ docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
   fs /repo --config /repo/examples/pii/betterleaks-pii-block.toml --redact --jsonl --output - --no-banner \
   || fail 'the PII block profile found something in the repository or in _site'
 
+# The list of database file extensions is the same in the rule, in both prefilters and in both history audits
+DB_EXTENSIONS='sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm'
+[ "$(grep -cF "$DB_EXTENSIONS" examples/pii/betterleaks-pii-block.toml)" = 2 ] || fail 'pii-database-file and the prefilter of the block profile list different database file extensions'
+for path in examples/pii/betterleaks-pii-warn.toml examples/pii/github-pii-scan.yml examples/pii/gitlab-pii-scan.yml; do
+  grep -qF "$DB_EXTENSIONS" "$path" || fail "$path lists other database file extensions than pii-database-file"
+done
+
+# The report filter removes the commit message, the author and the hash of the value. A temporary
+# repository gets a commit with a card number in its message and another one in a file. The numbers
+# are put together at run time, so that this file holds no card number itself
+PII_TEST="$(mktemp -d)"
+git init -q "$PII_TEST/repo"
+printf 'card = "4916 1948 7574 %s"\n' 9117 > "$PII_TEST/repo/pay.txt"
+git -C "$PII_TEST/repo" add pay.txt
+git -C "$PII_TEST/repo" -c user.name='Pii Author' -c user.email=pii-author@example.invalid -c commit.gpgsign=false \
+  commit -q -m "refund 4532 0151 1283 $(printf 0366) for Pii Customer"
+set +e
+docker run --rm --network none -v "$PII_TEST/repo:/t:ro" -v "$PWD/examples/pii:/cfg:ro" "$BETTERLEAKS_IMAGE" \
+  git /t --config /cfg/betterleaks-pii-block.toml --include=commit-messages --redact --jsonl --output - --no-banner \
+  2>/dev/null > "$PII_TEST/raw.jsonl"
+rc=$?
+set -e
+[ "$rc" = 1 ] || fail "the report filter test expected exit code 1 from Betterleaks, got $rc"
+awk -f examples/pii/pii-report-filter.awk "$PII_TEST/raw.jsonl" > "$PII_TEST/filtered.jsonl"
+[ "$(grep -c '"rule_id":"pci-card-number"' "$PII_TEST/filtered.jsonl")" = 2 ] || fail 'the report filter test expected two card number findings'
+grep -q '"path":"pay.txt"' "$PII_TEST/filtered.jsonl" || fail 'the report filter dropped the path of a finding'
+if grep -qE '4532 0151|1283 0366|7574 9117|Pii |pii-author|author|fingerprint|git\.message' "$PII_TEST/filtered.jsonl"; then
+  fail 'the report filter lets a commit message, an author or a hash through'
+fi
+rm -rf "$PII_TEST"
+
 echo 'all checks passed'

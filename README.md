@@ -328,7 +328,7 @@ Secret scanning **must run in CI** on every PR and must be a blocking check. Its
 - Take the current commands, flags, image tags and report format from the README and `--help` of the official repository, not from memory. The main modes: `betterleaks git <path>` - git history, `betterleaks filesystem <path>` - files, `betterleaks stdin` - a stream. A custom config file (by convention `.betterleaks.toml`) is passed with `--config` or the `BETTERLEAKS_CONFIG` variable: current versions do not load it from the repository by themselves
 - Check the code **and the full git history**, not only the last commit. In CI this needs a full clone (`fetch-depth: 0` in `actions/checkout`, `GIT_DEPTH: 0` in GitLab)
 - The Betterleaks image in the pipeline is pinned by digest (step 10)
-- Every scan in CI runs with `--redact`, so that a found value does not get into the job log
+- Every scan in CI runs with `--redact`, so that a found value does not get into the job log. `--redact` hides only the found value: each finding still carries the commit message, the author and a hash of the value. For a log that others can read, filter the report as the personal data check below describes
 
 An example job for GitHub Actions. For another CI system carry over the same four things: a full clone, an image pinned by digest, the `git` mode, `--redact`. Find the values in angle brackets by the "Rules for specific recommendations". In the fixing stage, verify the job as the "Fixing" section describes:
 
@@ -371,10 +371,16 @@ The check has two tiers:
 **What to check.** This is the audit: change nothing, follow rule 1
 
 - a PII scan runs in CI on every PR, is pinned by hash (step 10) and fails on high-confidence findings. A secret scan with the default rules does not count: it does not look for personal data
-- the PR job scans the commits of the PR (a range such as `--revision <base>..HEAD`), not only the final state of the files. A value that was added and removed in the same PR stays in the history. A scheduled or manual job scans the full history with a full clone
-- every PII scan in CI uses `--redact`, and the job log does not show the lines of the findings. Betterleaks prints the whole line around a finding, so other data on that line stays visible even with `--redact`. In CI print a report without line text: `--redact --jsonl --output -`
+- the PR job scans the commits and the commit messages of the PR (a range such as `--revision <base>..HEAD` with `--include=commit-messages`), not only the final state of the files. A value that was added and removed in the same PR stays in the history. A scheduled or manual job scans the full history with a full clone
+- every PII scan in CI uses `--redact`, and the job log shows no personal data. `--redact` is not enough on its own:
+  - the human-readable output prints the whole line around a finding, so other data on that line stays visible
+  - the JSON and JSONL report has no line text, but each finding carries the full commit message (`attributes."git.message"`), redacted only when the finding is in the message itself, the author's name and email, and `match.fingerprint`. The fingerprint is an unsalted SHA-256 of the value: for a card number, with its known prefix and Luhn digit, it can be reversed by brute force
+  - with `--output <file>` Betterleaks still prints every finding to the log, unless `--silent` is set
+
+  So in CI the report goes through a filter that keeps only the rule, the file, the line, the commit and the resource: `pii-report-filter.awk` from the examples below, or a `jq` expression that builds a new object from these fields. A filter that deletes known fields is weaker: a new Betterleaks version can add a field. The raw report is not printed and not kept as an artifact
+- the blocking PR job takes its config from the base branch (`git show <base>:ci/pii/betterleaks-pii-block.toml`), not from the PR. Otherwise a PR turns its own check green with a new exclusion. The config folder and the workflow file are listed in `CODEOWNERS` with a required review from code owners (step 7)
 - exceptions are narrow and explained: a list of published test values, `betterleaks:allow` on one line with a reason next to it, the path of one reviewed file. Excluding whole folders such as `tests/` from the card, IBAN and national ID rules is a finding: real data often ends up in fixtures
-- run the scan yourself with the example configs below: on the full history, with `--redact`, with the report in a temporary folder outside the repository. Look at database files and data exports separately: `.sqlite`, `.db`, `.dump`, `.bak`, `.sql` with `INSERT INTO`, `.csv`, `.xlsx`, `.parquet`. In `git` mode Betterleaks skips binary files, so list such files with `git log --all --diff-filter=A --name-only --format=`
+- run the scan yourself with the example configs below: on the full history, with `--redact`, with the report in a temporary folder outside the repository. Look at database files and data exports separately: `.sqlite` and its `-wal` and `-journal` files, `.db`, `.dump`, `.dmp`, `.bak`, `.pgdump`, `.mdf`, `.ibd`, `.realm`, `.sql` with `INSERT INTO`, `.csv`, `.xlsx`, `.parquet`. In `git` mode Betterleaks skips binary files, so list such files with `git log --all --diff-filter=A --name-only --format=`
 - in the report give the file, the line, the commit and the rule. Never the value, not even masked (rule 7)
 
 **Statuses** for the "Personal data" column of the summary matrix:
@@ -388,21 +394,30 @@ The check has two tiers:
 
 - real personal data in the repository or its history (payment cards, bank accounts, national IDs, customer records, real emails or phone numbers) is a **critical** finding in a public repository and **high** in a private one. The data must be removed and the exposure handled as a data leak. Removing it from the code is not enough: it stays in the git history, and rewriting the history is the user's decision only
 - no PII scan in CI is a **high** finding if the application handles personal or payment data (step 3), and **medium** in other cases
-- a scan in CI that prints found values or their lines to the job log is a **high** finding: the log becomes one more copy of the data, and in a public repository anyone can read it
+- a scan in CI that prints found values, their lines or commit messages to the job log is a **high** finding: the log becomes one more copy of the data, and in a public repository anyone can read it. The same for a report without a filter kept as an artifact
+- a blocking PR job that reads its config from the PR, or a config folder without a required code owner review, is a **medium** finding
 - a PII scan that runs but does not block the merge is a finding with the same priority as no scan (rule 3 of the "How to work" section). The warn job described below is not such a finding: it is an addition to a blocking job
 
 **What the scan must cover.** The example configs cover these categories. Use the list to check another tool too:
 
 | Category | What | Profile |
 |---|---|---|
-| Payment data | card numbers (Visa, Mastercard, American Express, Discover, UnionPay, Mir, JCB, Diners) with the Luhn checksum and the card network prefix; without separators only next to a keyword such as `card` or `pan`; card security codes next to `cvv` or `cvc`; IBANs of every country in the SWIFT IBAN registry with the country length and mod 97 | block |
-| National IDs | US SSN and ITIN; Germany: pension insurance number and tax ID; France: NIR; UK: National Insurance number; Spain: DNI and NIE; Italy: codice fiscale; Poland: PESEL; Netherlands: BSN; Sweden: personnummer. Each with its checksum or the ranges that are never issued. A short number (9-11 digits) needs a keyword on the same line, otherwise every timestamp and record ID matches | block |
+| Payment data | card numbers (Visa, Mastercard, American Express, Discover, UnionPay, Mir, JCB, Diners, Maestro, RuPay) with the Luhn checksum and the card network prefix; without separators only after a keyword such as `card` or `pan`, also glued to it; card security codes as values of `cvv` or `cvc` fields; IBANs of every country in the SWIFT IBAN registry, in upper or lower case, with the country length and mod 97 | block |
+| Card numbers without a keyword | 12-19 digits with the Luhn checksum and a card network prefix in a JSON value, a CSV row or a log line. Record IDs, trace IDs, timestamps and decimal fractions are left out | warn |
+| National IDs | US SSN and ITIN; Germany: pension insurance number and tax ID; France: NIR; UK: National Insurance number; Spain: DNI and NIE; Italy: codice fiscale, also in the omocodia form; Poland: PESEL; Netherlands: BSN; Sweden: personnummer. Each with its checksum or the ranges that are never issued. A short number (9-11 digits) needs a keyword on the same line, otherwise every timestamp and record ID matches | block |
 | The same IDs without a keyword | for data files and CSV exports, where the keyword is in the header and not on the line | warn |
 | Contact data | email addresses without role addresses (`noreply@`, `support@`), reserved test domains (`example.com`, `.test`, `.invalid`, `localhost`) and author files; international phone numbers without stub numbers | warn, block after tuning |
 | Names | only as values of name fields (`first_name`, `full_name`, `cardholder`, `beneficiary`, `fio` and others) without placeholders such as "John Doe". A regex for two capitalized words is not allowed: it finds every title and class name. Names in free text are found by Tier 2 | warn |
 | Other personal data | dates of birth and street addresses as values of such fields; passport, identity card and VAT numbers next to a keyword | warn |
 | Bank codes and wallets | SWIFT/BIC and US ABA routing numbers next to a keyword; Bitcoin, EVM and TRON addresses next to a wallet keyword, for fintech projects | warn |
-| Files | database files and dumps (`.sqlite`, `.db`, `.dump`, `.bak`, `.mdb`) block; data exports (`.csv`, `.xlsx`, `.parquet` and others) and `.sql` files with `INSERT INTO` warn | block and warn |
+| Files | database files and dumps (`.sqlite`, `.db`, `.dump`, `.bak`, `.mdb`, `.mdf`, `.ibd`, `.realm`, `.pgdump` and others) block, in every folder including build output; data exports (`.csv`, `.xlsx`, `.parquet` and others) and `.sql` files with `INSERT INTO` warn | block and warn |
+
+**What the scan does not cover.** Say it in the report when it matters for the repository:
+
+- the content of binary files: images, PDFs, office documents and database files are reported by their type, their content is not checked
+- card numbers in an unusual grouping, split over lines or written with other separators than a space or a dash
+- national IDs of countries that are not in the table, and names in free text without Tier 2
+- short national IDs that have no keyword on their line: only the warn profile and Tier 2 report them
 
 **How to fix.** This repository has ready files in `examples/pii/`, published next to this document. Copy them, then adapt them. Each file explains itself in its comments
 
@@ -412,28 +427,29 @@ The check has two tiers:
 | [`betterleaks-pii-warn.toml`](examples/pii/betterleaks-pii-warn.toml) | Tier 1, noisy rules: findings are warnings. It does not repeat the block rules | `ci/pii/`, same file name |
 | [`github-pii-scan.yml`](examples/pii/github-pii-scan.yml) | GitHub Actions: the PR block and warn jobs, the optional Presidio job, the full history audit | `.github/workflows/pii-scan.yml` |
 | [`gitlab-pii-scan.yml`](examples/pii/gitlab-pii-scan.yml) | GitLab CI: the same jobs for merge requests and scheduled pipelines | `ci/pii/`, included from `.gitlab-ci.yml` |
+| [`pii-report-filter.awk`](examples/pii/pii-report-filter.awk) | keeps only the safe fields of the JSONL report: no commit message, author or fingerprint. Runs on any awk, busybox included | `ci/pii/` |
 | [`presidio_pii_scan.py`](examples/pii/presidio_pii_scan.py), [`presidio-requirements.in`](examples/pii/presidio-requirements.in), [`presidio-requirements.txt`](examples/pii/presidio-requirements.txt) | Tier 2: the script, its top-level packages and the lock file with hashes | `ci/pii/` |
 
 The order of work in the fixing stage:
 
-1. copy the two configs and keep their names. Each config excludes both files by name: their rule tests hold synthetic values on purpose;
+1. copy the two configs and the report filter to `ci/pii/` and keep their names. Each config excludes both config files in `ci/pii/` by path: their rule tests hold synthetic values on purpose. A file with the same name in another folder is scanned;
 2. check the configs with the Betterleaks version you pin: `betterleaks config check ci/pii/`. It compiles every regex and expression and runs the rule tests in the files. It must pass before you add the jobs;
 3. adapt the configs: add the test values of the project's payment provider to the global `filter`, remove the rules for countries that the project does not handle, add a narrow exclusion for each reviewed fixture. Do not remove checksums to make a rule match more. Add a rule test for every rule you add or change;
-4. copy the jobs for the user's CI. Replace every version, digest and SHA in them with current ones found by the "Rules for specific recommendations": the pins in the examples show the form and get old. For another CI system carry over the same parts: a full clone, the image pinned by digest, the commit range of the PR, `--redact` with the JSONL report, a warn job that never blocks, the full history audit;
+4. copy the jobs for the user's CI. Replace every version, digest and SHA in them with current ones found by the "Rules for specific recommendations": the pins in the examples show the form and get old. For another CI system carry over the same parts: a full clone, the image pinned by digest, the commit range of the PR with its commit messages, the block config from the base branch, `--redact` with the JSONL report through the filter, a warn job that never blocks, the full history audit;
 5. run both configs on the full history locally before you open the PR. What they find are existing problems: handle them as the "Fixing" section says, and do not add exceptions to make the build pass;
 6. verify the block job as the "Fixing" section says. A safe violation is a synthetic card number with a valid Luhn checksum that is not on the test value list, in a temporary PR;
-7. the block job becomes a required check of the main branch (the user does this, step 7). The warn job and the Presidio job are not required. When a warn rule stays quiet for a while, suggest moving it to the block profile
+7. the block job becomes a required check of the main branch, and `ci/pii/` with the workflow file get a required code owner review (the user does this, step 7). The warn job and the Presidio job are not required. When a warn rule stays quiet for a while, suggest moving it to the block profile
 
 Facts about Betterleaks that the example configs depend on. Check them again in the official documentation when you pin a version:
 
-- the configs use the v2 format. At the time of writing v2 is published as release candidates, and the stable line is v1. A v1 binary does not load these files, and `minVersion` in them stops it with an error. If the secret scan must stay on v1, run the PII job with a v2 image next to it;
+- the configs use the v2 format. At the time of writing v2 is published as release candidates, and the stable line is v1. A v1 binary does not load these files, and `minVersion` in them stops it with an error. If the secret scan must stay on v1, run the PII job with a v2 image next to it. Release candidates change defaults: run `betterleaks config check ci/pii/` after every update;
 - v2 never loads a config from the repository by itself: pass it with `--config` or `BETTERLEAKS_CONFIG`;
 - v2 has no `allowlist` and no `entropy` keys. Exclusions are Expr expressions: `prefilter` skips a whole file before matching, `filter` drops one finding when it returns true;
 - regexes run on RE2: no lookahead, no lookbehind, no backreferences. Conditions such as "the area is not 000" and checksums are written in `filter`;
 - `betterleaks:allow` on a line suppresses the findings on that line. Ask for the reason on the same line and check it in review;
 - in `git` mode Betterleaks scans the added lines of text patches and skips binary files. So the example PR job also scans the checked-out files for database files (`fs` mode), and the audit lists them with `git log`
 
-About Tier 2: `presidio_pii_scan.py` analyzes the lines that a PR adds. In data files it reads the whole line, in code only string literals, and it skips author and license files. It fails on IDs and card numbers with a valid checksum and warns about names (NER score 0.75 or higher), emails and phone numbers. It never prints a value, works offline and is installed only from the lock file with hashes. The Presidio project moved from `microsoft/presidio` to `data-privacy-stack/presidio`, and its images moved from the Microsoft registry to `ghcr.io/data-privacy-stack`: old references are a finding of step 10. Check the project by the "Rules for specific recommendations" before you suggest it
+About Tier 2: `presidio_pii_scan.py` analyzes the lines that a PR adds since its merge base. In data and config files it reads the whole line, in code only string literals, and it skips author and license files. It fails on card numbers, IBANs and IDs with a strong checksum, and warns about names (NER score 0.75 or higher), emails, phone numbers and IDs that are plain digits (Dutch BSN, German tax ID, PESEL): about one random number in ten passes their checksum, and Presidio does not need a keyword to accept them. It never prints a value, works offline and is installed only from the lock file with hashes. The Presidio project moved from `microsoft/presidio` to `data-privacy-stack/presidio`, and its images moved from the Microsoft registry to `ghcr.io/data-privacy-stack`: old references are a finding of step 10. Check the project by the "Rules for specific recommendations" before you suggest it
 
 **Platform features.** They add to the CI scan but do not replace it. Check the current names, plans and limits in the platform documentation (step 13):
 

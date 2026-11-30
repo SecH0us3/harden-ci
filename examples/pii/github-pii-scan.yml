@@ -3,30 +3,42 @@
 #
 # How to use
 #   1. Copy this file to .github/workflows/pii-scan.yml
-#   2. Copy betterleaks-pii-block.toml and betterleaks-pii-warn.toml to ci/pii/ (keep the
-#      file names: the configs exclude themselves by name). For the optional Presidio job,
-#      also copy presidio_pii_scan.py and presidio-requirements.txt to ci/pii/
+#   2. Copy betterleaks-pii-block.toml, betterleaks-pii-warn.toml and pii-report-filter.awk
+#      to ci/pii/ (keep the path: the configs exclude themselves by it). For the optional
+#      Presidio job, also copy presidio_pii_scan.py and presidio-requirements.txt to ci/pii/
 #   3. Replace every pinned version below with the current one: a release at least 7 days
 #      old, the image digest read from the registry and the action SHA read from GitHub
 #      (harden-ci, "Rules for specific recommendations"). The pins here were checked on
-#      2026-11-30 and get old
+#      2026-11-30 and get old. After a Betterleaks update run `betterleaks config check ci/pii/`
+#      again: for example v2.0.0-rc.10 turns on entropy checks by default
 #   4. Make "PII (block)" a required status check of the main branch. Do not make
-#      "PII (warn)" or "PII names (Presidio)" required: they only warn
+#      "PII (warn)" required: it only warns. "PII names (Presidio)" is optional: it fails on
+#      card numbers and IDs with a valid checksum and warns about names, emails and phone
+#      numbers. Do not make it required until its findings are tuned
+#   5. Add ci/pii/ and this workflow file to CODEOWNERS and require a review from code
+#      owners. The block job reads its config from the base branch, so a pull request cannot
+#      turn its own check green with a new exclusion. Change the config in its own pull request
 #
 # Jobs
-#   pii-block    every PR: the commits of the PR with the strict profile, plus the files of
-#                the checked-out tree for database files. Fails the PR on a finding
-#   pii-warn     every PR: the same commits with the noisy profile. Shows a warning, never fails
+#   pii-block    every PR: the commits and commit messages of the PR with the strict profile,
+#                plus the files of the checked-out tree for database files. Fails the PR on a finding
+#   pii-warn     every PR: the same commits with the noisy profile, plus the files of the
+#                checked-out tree for data exports. Shows a warning, never fails on a finding
 #   pii-names    every PR, optional: Presidio NER for names and checksum-validated IDs in the
-#                added lines. Delete the job if you do not need it
+#                added lines. Fails on blocking findings, not required. Delete the job if you
+#                do not need it
 #   pii-history  every week and on demand: all branches, tags and commit messages of the full
 #                history. A finding there means the data is already published in git
 #
 # Safety
-#   - --redact replaces the found value. --jsonl --output - prints findings as JSON lines with
-#     the rule, file, line and commit, but without the text of the line: the human-readable
-#     output prints the whole line, and other personal data on that line would stay visible
-#   - Betterleaks runs with --network none and a read-only mount: it needs neither network nor write access
+#   - --redact replaces the found value, but a finding still holds the full commit message
+#     (attributes."git.message"), the author's name and email and an unsalted hash of the value
+#     (match.fingerprint), which can be reversed for a card number. So the JSONL report goes
+#     through pii-report-filter.awk: it prints only the rule, file, line, commit and resource.
+#     Never print the report of Betterleaks without it, and do not upload it as an artifact
+#   - `shell: bash` runs every step with `set -o pipefail`: the exit code of Betterleaks
+#     survives the pipe into the filter
+#   - Betterleaks runs with --network none and read-only mounts: it needs neither network nor write access
 #   - no ${{ }} expression with pull request data is used inside run:. Values go through env
 #   - the token is read-only and the checkout does not keep credentials
 
@@ -41,10 +53,15 @@ on:
 permissions:
   contents: read
 
-# A new push to the same pull request cancels the scan of the previous one
+# A new push to the same pull request cancels the scan of the previous one. The weekly and
+# the manual history audits are in their own groups and are never cancelled
 concurrency:
-  group: pii-scan-${{ github.ref }}
-  cancel-in-progress: true
+  group: pii-scan-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   # The official Betterleaks image, see https://github.com/betterleaks/betterleaks. These configs need v2
@@ -62,24 +79,40 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Scan the commits of this pull request
+      # The config comes from the base branch, not from the pull request. Only the first pull
+      # request, which adds the config, is checked with its own copy
+      - name: Take the block config from the base branch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pii"
+          if git cat-file -e "$BASE_SHA:ci/pii/betterleaks-pii-block.toml" 2>/dev/null; then
+            git show "$BASE_SHA:ci/pii/betterleaks-pii-block.toml" > "$RUNNER_TEMP/pii/betterleaks-pii-block.toml"
+          else
+            echo "::warning title=PII config of this pull request::The base branch has no ci/pii/betterleaks-pii-block.toml yet, so the config of this pull request is used. Review it with care"
+            cp ci/pii/betterleaks-pii-block.toml "$RUNNER_TEMP/pii/"
+          fi
+
+      - name: Scan the commits and commit messages of this pull request
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: >
-          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE"
-          git /repo --config /repo/ci/pii/betterleaks-pii-block.toml
-          --revision "$BASE_SHA..HEAD"
+          docker run --rm --network none -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/pii:/cfg:ro" "$BETTERLEAKS_IMAGE"
+          git /repo --config /cfg/betterleaks-pii-block.toml
+          --revision "$BASE_SHA..HEAD" --include=commit-messages
           --redact --jsonl --output - --no-banner
+          | awk -f ci/pii/pii-report-filter.awk
 
       # In git mode Betterleaks reads text patches and skips binary files, so a binary
       # database file is found by a scan of the checked-out files
       - name: Look for database files in the checked-out tree
         if: ${{ !cancelled() }}
         run: >
-          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE"
-          fs /repo --config /repo/ci/pii/betterleaks-pii-block.toml
+          docker run --rm --network none -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/pii:/cfg:ro" "$BETTERLEAKS_IMAGE"
+          fs /repo --config /cfg/betterleaks-pii-block.toml
           --isolate-rule pii-database-file
           --redact --jsonl --output - --no-banner
+          | awk -f ci/pii/pii-report-filter.awk
 
   pii-warn:
     name: PII (warn)
@@ -100,11 +133,30 @@ jobs:
           set +e
           docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
             git /repo --config /repo/ci/pii/betterleaks-pii-warn.toml \
-            --revision "$BASE_SHA..HEAD" \
-            --redact --jsonl --output - --no-banner --exit-code 3
+            --revision "$BASE_SHA..HEAD" --include=commit-messages \
+            --redact --jsonl --output - --no-banner --exit-code 3 \
+            | awk -f ci/pii/pii-report-filter.awk
           rc=$?
           if [ "$rc" -eq 3 ]; then
             echo "::warning title=Possible personal data::The warn profile found possible personal data. Values are redacted. See the rule, file and line in the log of this step"
+            exit 0
+          fi
+          exit "$rc"
+
+      # Spreadsheets and columnar files (.xlsx, .ods, .parquet and others) are binary, and git
+      # mode skips them. The same exit code handling as above
+      - name: Look for data exports in the checked-out tree
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
+            fs /repo --config /repo/ci/pii/betterleaks-pii-warn.toml \
+            --isolate-rule pii-data-export-file \
+            --redact --jsonl --output - --no-banner --exit-code 3 \
+            | awk -f ci/pii/pii-report-filter.awk
+          rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning title=Data exports in the repository::Check that these files hold synthetic data only. See the files in the log of this step"
             exit 0
           fi
           exit "$rc"
@@ -120,17 +172,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The same Python version as the image of the GitLab example
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.16"
+          python-version: "3.12.15"
 
-      # Every package, transitive ones and the spaCy model included, is pinned by hash
+      # Every package, transitive ones and the spaCy model included, is pinned by hash.
+      # The lock is made for Linux x86_64: a runner on another platform needs its own lock
       - name: Install Presidio
         run: >
           python -m pip install --disable-pip-version-check --require-hashes --no-deps
           --only-binary=:all: -r ci/pii/presidio-requirements.txt
 
-      # Fails on checksum-validated IDs and card numbers. Names, emails and phone numbers are warnings
+      # Fails on card numbers, IBANs and IDs with a strong checksum. Names, emails, phone numbers
+      # and plain-digit IDs (BSN, German tax ID, PESEL) are warnings
       - name: Analyze the lines added by this pull request
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -154,11 +209,13 @@ jobs:
           git /repo --config /repo/ci/pii/betterleaks-pii-block.toml
           --include=merges,commit-messages,tag-messages
           --redact --jsonl --output - --no-banner
+          | awk -f ci/pii/pii-report-filter.awk
 
+      # The same extensions as the rule pii-database-file
       - name: List database files that were ever committed
         if: ${{ !cancelled() }}
         run: |
-          found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db|dump|bak|mdb|accdb)$' | sort -u || true)"
+          found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm)(-(wal|journal))?$' | sort -u || true)"
           if [ -n "$found" ]; then
             printf '%s\n' "$found"
             echo "::error title=Database files in the git history::These files were committed at some point. Check what they hold"

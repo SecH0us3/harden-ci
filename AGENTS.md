@@ -13,7 +13,7 @@ If you were asked to apply harden-ci to another repository, this file is not for
 - `site/head.html` - description, canonical address, icons and social preview tags for the HTML page
 - `site/assets/` - the icon and the social preview image. Each PNG is rendered from the SVG next to it
 - `site/llms.txt`, `site/robots.txt`, `site/ai.txt`, `site/sitemap.xml` - published as they are
-- `examples/pii/` - files that agents copy into the audited repository for the personal data and payment data check in step 8: Betterleaks configs, GitHub Actions and GitLab CI jobs, and an optional Presidio script with its locked requirements
+- `examples/pii/` - files that agents copy into the audited repository for the personal data and payment data check in step 8: Betterleaks configs, GitHub Actions and GitLab CI jobs, a filter for the Betterleaks report, and an optional Presidio script with its locked requirements
 - `.github/workflows/pages.yml` - runs the build and the check on every pull request, and publishes from `main`
 
 ## Build and check
@@ -27,7 +27,7 @@ sh site/check.sh
 
 Both must exit with code 0. `site/check.sh` prints `all checks passed`. There are no other tests. The same two commands run in CI
 
-`site/check.sh` also runs the Betterleaks image that `examples/pii/github-pii-scan.yml` pins: `config check` runs the rule tests of both example configs, and a scan with the block profile must find nothing in the repository and in `_site/`
+`site/check.sh` also runs the Betterleaks image that `examples/pii/github-pii-scan.yml` pins: `config check` runs the rule tests of both example configs, a scan with the block profile must find nothing in the repository and in `_site/`, and a scan of a temporary repository checks that `pii-report-filter.awk` removes commit messages, authors and hashes from the report
 
 ## Published files
 
@@ -70,7 +70,8 @@ The crawler policy is: everything is allowed, for search, for fetching on a user
 - the examples follow the same pin rules as the workflow. The two CI files say on which date their pins were checked. When you change a pin, update that date
 - every personal data or payment data value in the repository is synthetic or fails its checksum. `site/check.sh` scans the repository with the block profile. Do not add an exclusion to make it pass, change the value
 - every rule in the Betterleaks configs has at least one `[[rules.tests]]` case that must match and one that must not
-- keep the file names of the configs: they exclude themselves from the scan by name
+- keep the file names and the folder of the configs: they exclude themselves from the scan by path
+- the list of database file extensions is in the rule `pii-database-file`, in the global `prefilter` of both configs and in the `git log` audit of both CI files. `site/check.sh` checks that they are the same
 - the list of known test values is in the global filter of both configs and in `TEST_VALUES` of `presidio_pii_scan.py`. Keep them in sync
 - `presidio-requirements.txt` is generated from `presidio-requirements.in` with `uv pip compile`. The command is in the header of both files. Do not edit the lock by hand
 

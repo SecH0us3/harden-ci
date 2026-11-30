@@ -7,12 +7,19 @@ numeric IDs. This script covers both cases for the lines that a pull request add
 
 - names (PERSON) found by the spaCy NER model, reported as warnings
 - national IDs and payment data without a keyword, accepted only when the checksum is
-  valid (Luhn, ISO 7064 mod 97, mod 23, 11-proof, PESEL and Steuer-ID check digits).
-  These fail the job
+  valid. Card numbers (Luhn), IBANs (ISO 7064 mod 97), Spanish NIF and NIE, Italian
+  codice fiscale, Swedish personnummer, German pension insurance number and French NIR
+  fail the job
+- Dutch BSN, German tax ID and Polish PESEL are only warnings. They are 9 or 11 plain
+  digits, and about one random number in ten passes their checksum. Presidio gives a
+  match with a valid checksum the score 1.0 even with no keyword next to it, so record
+  IDs in data files and code would fail the job. Betterleaks blocks them with a keyword
 
 What it reads
-- the lines added between --base and --head (git diff), or whole files given with --files
-- data files (.csv .tsv .json .jsonl .ndjson .xml .sql .log .txt): the whole line
+- the lines added between --base and --head (git diff base...head: only the changes of the
+  branch since its merge base), or whole files given with --files
+- data and config files (.csv .tsv .json .jsonl .ndjson .xml .sql .log .txt .yml .yaml
+  .toml .ini .cfg .conf .properties .env .md .html): the whole line
 - other text files: only string literals in quotes, so that code identifiers are not
   taken for names
 - it skips authorship and license files, where names and emails are expected, and lines
@@ -37,6 +44,7 @@ Checked with presidio-analyzer 2.2.366 and en_core_web_md 3.8.0
 """
 
 import argparse
+import codecs
 import os
 import re
 import subprocess
@@ -68,21 +76,30 @@ SPACY_MODEL = os.environ.get("PRESIDIO_SPACY_MODEL", "en_core_web_md")
 # A finding of these types fails the job. Their recognizers validate a checksum, and
 # Presidio gives a validated match the score 1.0
 BLOCK_ENTITIES = {
-    "CREDIT_CARD", "IBAN_CODE", "ES_NIF", "ES_NIE", "IT_FISCAL_CODE", "PL_PESEL",
-    "SE_PERSONNUMMER", "DE_TAX_ID", "DE_SOCIAL_SECURITY", "FR_NIR", "NL_BSN",
+    "CREDIT_CARD", "IBAN_CODE", "ES_NIF", "ES_NIE", "IT_FISCAL_CODE",
+    "SE_PERSONNUMMER", "DE_SOCIAL_SECURITY", "FR_NIR",
 }
-# These are reported as warnings: there is no checksum, or the model can be wrong
-WARN_ENTITIES = {"PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "US_SSN", "US_ITIN", "UK_NINO"}
+# These are reported as warnings: there is no checksum, the model can be wrong, or the ID
+# is plain digits that a random number passes about once in ten (NL_BSN, DE_TAX_ID, PL_PESEL)
+WARN_ENTITIES = {
+    "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "US_SSN", "US_ITIN", "UK_NINO",
+    "NL_BSN", "DE_TAX_ID", "PL_PESEL",
+}
 
-DATA_FILE = re.compile(r"(?i)\.(?:csv|tsv|json|jsonl|ndjson|xml|sql|log|txt)$")
+DATA_FILE = re.compile(
+    r"(?i)\.(?:csv|tsv|json|jsonl|ndjson|xml|sql|log|txt|ya?ml|toml|ini|cfg|conf|properties|md|markdown|html?)$"
+    r"|(?:^|/)\.env(?:\.[\w.-]+)?$"
+)
 SKIP_FILE = re.compile(
     r"(?i)(?:^|/)(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS|CONTRIBUTORS|MAINTAINERS|CODEOWNERS|"
-    r"\.mailmap|package\.json|pyproject\.toml|betterleaks-pii-(?:block|warn)\.toml)(?:\.[a-z]+)?$"
+    r"\.mailmap|package\.json|pyproject\.toml)(?:\.[a-z]+)?$"
+    # The Betterleaks configs in their folder: their rule tests hold synthetic values
+    r"|(?:^|/)(?:ci|examples)/pii/betterleaks-pii-(?:block|warn)\.toml$"
     # Styles, images and lock files: their strings are font names, colors and hashes
     r"|\.(?:css|scss|sass|less|svg|lock|min\.js|map)$"
 )
 STRING_LITERAL = re.compile(r"\"((?:[^\"\\\n]|\\.){3,})\"|'((?:[^'\\\n]|\\.){3,})'")
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # The same line marker as in Betterleaks. The reviewer checks the reason next to it
 ALLOW_MARKER = "betterleaks:allow"
 # Role addresses and reserved test domains (RFC 2606, RFC 6761), as in betterleaks-pii-warn.toml
@@ -185,26 +202,54 @@ def build_analyzer():
 def git(*args):
     result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
-        sys.exit(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        print(f"git {' '.join(args)} failed: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(2)
     return result.stdout
+
+
+def diff_path(text):
+    """The path from a `+++ ` line. Git puts a path with special characters in quotes, with C escapes"""
+    if text == "/dev/null":
+        return None
+    if text.startswith('"') and text.endswith('"'):
+        text = codecs.escape_decode(text[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
+    return text[2:] if text.startswith("b/") else None
 
 
 def added_lines(base, head):
     """Yield (path, line number, text) for every line added between base and head"""
     diff = git(
         "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-        "--unified=0", "--diff-filter=AMR", "--src-prefix=a/", "--dst-prefix=b/", base, head,
+        "--unified=0", "--diff-filter=AMR", "--src-prefix=a/", "--dst-prefix=b/", f"{base}...{head}",
     )
-    path, line = None, 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
-            path = raw[6:] if raw.startswith("+++ b/") else None
+    # Inside a hunk the lines are counted by its @@ header, so an added line that starts
+    # with "++ " or "@@" is not taken for a header
+    path, line, old_left, new_left = None, 0, 0, 0
+    for raw in diff.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                if path:
+                    yield path, line, raw[1:]
+                line += 1
+                new_left -= 1
+            elif raw.startswith("-"):
+                old_left -= 1
+            elif raw.startswith(" "):
+                line += 1
+                old_left -= 1
+                new_left -= 1
+            # "\ No newline at end of file" is not counted
+            continue
+        if raw.startswith("diff --git "):
+            path = None
+        elif raw.startswith("+++ "):
+            path = diff_path(raw[4:])
         elif raw.startswith("@@"):
             match = HUNK.match(raw)
-            line = int(match.group(1)) if match else 0
-        elif raw.startswith("+") and path:
-            yield path, line, raw[1:]
-            line += 1
+            if match:
+                old_left = int(match.group(1) or 1)
+                line = int(match.group(2))
+                new_left = int(match.group(3) or 1)
 
 
 def file_lines(paths):
@@ -237,11 +282,17 @@ def is_test_value(entity, value):
     return False
 
 
+def escape_property(value):
+    """Escaping for a property of a GitHub workflow command, such as file="""
+    return (value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            .replace(":", "%3A").replace(",", "%2C"))
+
+
 def report(level, path, line, entity, score, length):
     message = f"{entity} (score {score:.2f}, value redacted, {length} characters)"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         kind = "error" if level == "BLOCK" else "warning"
-        print(f"::{kind} file={path},line={line},title=Possible personal data::{message}")
+        print(f"::{kind} file={escape_property(path)},line={line},title=Possible personal data::{message}")
     else:
         print(f"{level} {path}:{line} {message}")
 

@@ -2,7 +2,9 @@
 # Source: https://harden-ci.secmy.app/
 #
 # Do not install from this file. Install from presidio-requirements.txt, which pins every
-# package, including transitive ones, by version and hash:
+# package, including transitive ones, by version and hash. The lock is made for Linux
+# x86_64 and Python 3.12: wheels for another platform are not in it, so a runner on arm64,
+# macOS or Windows needs its own lock:
 #   python -m pip install --require-hashes --no-deps --only-binary=:all: -r presidio-requirements.txt
 #
 # To update: pick versions that are at least 7 days old, then generate the lock again

@@ -15,7 +15,9 @@
 #     `prefilter` (skips whole files) or `filter` (drops one finding, returns true to drop)
 #   - Regexes run on RE2 (the CLI default): no lookahead, lookbehind or backreferences.
 #     Checksums are computed in the filters instead
-#   - Always scan with --redact, so that found values do not get into CI logs
+#   - Always scan with --redact, so that found values do not get into CI logs. In CI also pass
+#     the JSONL report through pii-report-filter.awk: --redact does not hide the commit
+#     message, the author or the hash of the value
 #
 # How to check this file and run it
 #   betterleaks config check ci/pii/betterleaks-pii-block.toml      # compiles and runs [[rules.tests]]
@@ -39,19 +41,26 @@
 #
 # The [[rules.tests]] below use synthetic values made for this file: random numbers with a
 # valid or a broken checksum. They do not belong to anyone. They are the reason why this file
-# excludes itself in `prefilter`. Keep the file name, or change that line too
+# excludes itself in `prefilter`. Keep the path ci/pii/, or change that line too
 
 title = "harden-ci PII and PCI rules - block profile"
 minVersion = "2.0.0-rc.1"
 
 prefilter = '''
-matchesAny(attributes["path"], [
-  // This file and the warn profile: their rule tests contain synthetic values on purpose
-  `(?:^|/)betterleaks-pii-(?:block|warn)\.toml$`,
+let p = attributes["path"] ?? "";
+// Database files are checked in every folder, build output included (rule pii-database-file).
+// Keep this list the same as the path of that rule
+let db = matchesAny(p, [`(?i)\.(?:sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm)(?:-(?:wal|journal))?$`]);
+(!db && matchesAny(p, [
+  // Dependencies and build output: skipped for the text rules only
+  `(?:^|/)(?:node_modules|vendor|bower_components|\.venv|venv|dist|build|target|bin|obj)/`,
+])) ||
+matchesAny(p, [
+  // This file and the warn profile in their folder: their rule tests contain synthetic
+  // values on purpose. A file with this name in another folder is scanned
+  `(?:^|/)(?:ci|examples)/pii/betterleaks-pii-(?:block|warn)\.toml$`,
   // Git internals, when a folder is scanned with `fs`
   `(?:^|/)\.git/`,
-  // Dependencies and build output
-  `(?:^|/)(?:node_modules|vendor|bower_components|\.venv|venv|dist|build|target|bin|obj)/`,
   // Lock files: hashes and versions, no personal data
   `(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|deno\.lock|go\.sum|go\.work\.sum|Cargo\.lock|poetry\.lock|Pipfile\.lock|uv\.lock|Gemfile\.lock|composer\.lock|packages\.lock\.json|gradle\.lockfile|\.terraform\.lock\.hcl)$`,
   // Media, fonts and compiled files. Archives are not excluded: a dump can hide in one
@@ -101,7 +110,7 @@ let luhn = reduce(0..(n - 1), #acc + (let x = int(d[n - 1 - #:n - #]) * (# % 2 =
 // Mixed separators ("1234 5678-...") are not how card numbers are written
 !matchesAny(finding.secret, [`^[0-9 ]+$`, `^[0-9-]+$`]) ||
 luhn % 10 != 0 ||
-// Visa, Mastercard, American Express, Discover, UnionPay, Mir, JCB, Diners Club
+// Visa, Mastercard, American Express, Discover, UnionPay, Mir, JCB, Diners Club, Maestro, RuPay
 !matchesAny(d, [
   `^4(?:\d{12}|\d{15}|\d{18})$`,
   `^(?:5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)\d{12}$`,
@@ -111,6 +120,11 @@ luhn % 10 != 0 ||
   `^220[0-4]\d{12,15}$`,
   `^35(?:2[89]|[3-8]\d)\d{12,15}$`,
   `^3(?:0[0-5]|[689]\d)\d{11,16}$`,
+  // Maestro: 12 to 19 digits
+  `^(?:5018|5020|5038|5893|6304|6759|676[1-3])\d{8,15}$`,
+  // RuPay
+  `^(?:60|65|81|82)\d{14}$`,
+  `^508\d{13}$`,
 ])
 '''
 
@@ -135,6 +149,16 @@ input = "2202 1843 2032 5354"
 expect = [{ secret = "2202 1843 2032 5354" }]
 
 [[rules.tests]]
+name = "maestro with spaces"
+input = "6759 1040 8030 8364"
+expect = [{ secret = "6759 1040 8030 8364" }]
+
+[[rules.tests]]
+name = "rupay with spaces"
+input = "6081 1040 8030 8363"
+expect = [{ secret = "6081 1040 8030 8363" }]
+
+[[rules.tests]]
 name = "broken luhn checksum"
 input = "4290 5541 2403 1350"
 expect = []
@@ -156,11 +180,11 @@ expect = []
 
 [[rules]]
 id = "pci-card-number-in-context"
-description = "Payment card number (PAN) without separators next to a card keyword, with a valid prefix and Luhn checksum"
+description = "Payment card number (PAN) without separators after a card keyword, also glued to it, with a valid prefix and Luhn checksum"
 confidence = "high"
 tags = ["pii", "pci", "block"]
 keywords = ["card", "pan", "visa", "mastercard", "amex", "credit", "debit", "cc_num", "ccnum", "ccn"]
-regex = '''(?i)(?:card|(?:\b|_)pan(?:\b|_)|visa|mastercard|amex|credit|debit|(?:\b|_)cc_?num|(?:\b|_)ccn\b)[^0-9\n]{0,40}\b(\d{13,19})\b'''
+regex = '''(?i)(?:card|(?:\b|_)pan(?:\b|_)|visa|mastercard|amex|credit|debit|(?:\b|_)cc_?num|(?:\b|_)ccn\b)[^0-9\n]{0,40}(\d{12,19})\b'''
 filter = '''
 let d = finding.secret;
 let n = len(d);
@@ -175,6 +199,11 @@ luhn % 10 != 0 ||
   `^220[0-4]\d{12,15}$`,
   `^35(?:2[89]|[3-8]\d)\d{12,15}$`,
   `^3(?:0[0-5]|[689]\d)\d{11,16}$`,
+  // Maestro: 12 to 19 digits
+  `^(?:5018|5020|5038|5893|6304|6759|676[1-3])\d{8,15}$`,
+  // RuPay
+  `^(?:60|65|81|82)\d{14}$`,
+  `^508\d{13}$`,
 ])
 '''
 
@@ -199,6 +228,21 @@ input = "pan: 4064043767677576170"
 expect = [{ secret = "4064043767677576170" }]
 
 [[rules.tests]]
+name = "glued to the keyword"
+input = "card4539148803436467"
+expect = [{ secret = "4539148803436467" }]
+
+[[rules.tests]]
+name = "maestro 12 digits"
+input = "debit_card=501852601811"
+expect = [{ secret = "501852601811" }]
+
+[[rules.tests]]
+name = "rupay 16 digits"
+input = "card_no: 8282462819482195"
+expect = [{ secret = "8282462819482195" }]
+
+[[rules.tests]]
 name = "no keyword"
 input = "order_id = 4290554124031359"
 expect = []
@@ -214,7 +258,7 @@ description = "Card security code (CVV, CVC) assigned to a field. PCI DSS forbid
 confidence = "high"
 tags = ["pii", "pci", "block"]
 keywords = ["cvv", "cvc", "cvn", "security_code", "securitycode", "card_verification", "cardverification"]
-regex = '''(?i)(?:cvv2?|cvc2?|cvn|card_?security_?code|card_?verification_?(?:code|value))\w*["']?\s*[:=]\s*["']?(\d{3,4})(?:\b|$)'''
+regex = '''(?i)(?:cvv2?|cvc2?|cvn|card_?security_?code|card_?verification_?(?:code|value))(?:[_-]?(?:2|code|value|number|num|nr|no))?["']?\s*[:=]\s*["']?(\d{3,4})(?:\b|$)'''
 filter = '''
 finding.secret in ["123", "1234", "321", "4321"] ||
 matchesAny(finding.secret, [`^(?:0+|1+|2+|3+|4+|5+|6+|7+|8+|9+)$`])
@@ -231,6 +275,21 @@ input = "card_cvc2 = 7302"
 expect = [{ secret = "7302" }]
 
 [[rules.tests]]
+name = "camel case key"
+input = "cvvCode: 4096"
+expect = [{ secret = "4096" }]
+
+[[rules.tests]]
+name = "a setting that starts with cvv"
+input = "cvvTimeoutSeconds: 300"
+expect = []
+
+[[rules.tests]]
+name = "a limit that starts with cvc"
+input = "cvc_max_attempts = 100"
+expect = []
+
+[[rules.tests]]
 name = "placeholder value"
 input = "cvv: 123"
 expect = []
@@ -242,13 +301,13 @@ expect = []
 
 [[rules]]
 id = "pci-iban"
-description = "IBAN with a country code from the SWIFT IBAN registry, the right length for that country and a valid ISO 7064 mod 97 checksum"
+description = "IBAN in upper or lower case with a country code from the SWIFT IBAN registry, the right length for that country and a valid ISO 7064 mod 97 checksum"
 confidence = "high"
 tags = ["pii", "pci", "block"]
-regex = '''\b([A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?)\b'''
+regex = '''(?i)\b([A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?)\b'''
 # Lengths from the SWIFT IBAN registry, release 101. Update the map when the registry adds a country
 filter = '''
-let v = replace(finding.secret, " ", "");
+let v = upper(replace(finding.secret, " ", ""));
 let lengths = {
   "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22,
   "BI": 27, "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27,
@@ -287,6 +346,11 @@ expect = [{ secret = "GB68NWBK76386903865848" }]
 name = "dutch iban"
 input = "rekening NL49 ABNA 7062 9565 14"
 expect = [{ secret = "NL49 ABNA 7062 9565 14" }]
+
+[[rules.tests]]
+name = "lower case"
+input = "iban: gb68nwbk76386903865848"
+expect = [{ secret = "gb68nwbk76386903865848" }]
 
 [[rules.tests]]
 name = "broken checksum"
@@ -343,12 +407,16 @@ expect = []
 
 [[rules]]
 id = "pii-it-codice-fiscale"
-description = "Italian codice fiscale with a valid control character"
+description = "Italian codice fiscale, also in the omocodia form, with a valid control character"
 confidence = "high"
 tags = ["pii", "national-id", "block"]
-regex = '''\b([A-Z]{6}\d{2}[ABCDEHLMPRST]\d{2}[A-Z]\d{3}[A-Z])\b'''
+# Omocodia: for people with the same code, the digits from the right are replaced by
+# the letters LMNPQRSTUV. The control character is computed on the code as written
+regex = '''\b([A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z])\b'''
 filter = '''
 let v = finding.secret;
+// The letters replace digits from the right only, and at least the first digit stays
+let s = v[6:8] + v[9:11] + v[12:15];
 let odd = {
   "0": 1, "1": 0, "2": 5, "3": 7, "4": 9, "5": 13, "6": 15, "7": 17, "8": 19, "9": 21,
   "A": 1, "B": 0, "C": 5, "D": 7, "E": 9, "F": 13, "G": 15, "H": 17, "I": 19, "J": 21,
@@ -357,13 +425,28 @@ let odd = {
 };
 let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 let t = reduce(0..14, #acc + (# % 2 == 0 ? odd[v[#:# + 1]] : (let k = indexOf(alphabet, v[#:# + 1]); k < 10 ? k : k - 10)), 0);
-v[15:16] != "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[t % 26:t % 26 + 1]
+!(s matches "^[0-9]+[LMNPQRSTUV]*$") || v[15:16] != "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[t % 26:t % 26 + 1]
 '''
 
 [[rules.tests]]
 name = "codice fiscale"
 input = 'codice_fiscale = "RKVDSC29T17T404Y"'
 expect = [{ secret = "RKVDSC29T17T404Y" }]
+
+[[rules.tests]]
+name = "omocodia, one letter"
+input = "cf: RKVDSC29T17T40QV"
+expect = [{ secret = "RKVDSC29T17T40QV" }]
+
+[[rules.tests]]
+name = "omocodia, three letters"
+input = "RKVDSC29T17TQLQD"
+expect = [{ secret = "RKVDSC29T17TQLQD" }]
+
+[[rules.tests]]
+name = "letters not from the right"
+input = "RKVDSCN9T17T404N"
+expect = []
 
 [[rules.tests]]
 name = "wrong control character"
@@ -644,12 +727,37 @@ id = "pii-database-file"
 description = "Database file or dump committed to the repository. It can hold customer records"
 confidence = "high"
 tags = ["pii", "file", "block"]
-path = '''(?i)\.(?:sqlite3?|db|dump|bak|mdb|accdb)$'''
+# Keep this list the same as `db` in the global prefilter and as the `git log` audit in the CI files
+path = '''(?i)\.(?:sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm)(?:-(?:wal|journal))?$'''
 
 [[rules.tests]]
 name = "sqlite file"
 input = "SQLite format 3"
 attributes = { path = "backup/customers.sqlite" }
+expect = [{ secret = "" }]
+
+[[rules.tests]]
+name = "sqlite file in a build folder"
+input = "SQLite format 3"
+attributes = { path = "build/users.sqlite" }
+expect = [{ secret = "" }]
+
+[[rules.tests]]
+name = "sqlite write-ahead log"
+input = "x"
+attributes = { path = "data/app.db-wal" }
+expect = [{ secret = "" }]
+
+[[rules.tests]]
+name = "sql server data file"
+input = "x"
+attributes = { path = "db/Customers.mdf" }
+expect = [{ secret = "" }]
+
+[[rules.tests]]
+name = "postgres custom dump"
+input = "PGDMP"
+attributes = { path = "backups/prod.pgdump" }
 expect = [{ secret = "" }]
 
 [[rules.tests]]

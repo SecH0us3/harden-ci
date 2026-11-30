@@ -2,35 +2,45 @@
 # Source: https://harden-ci.secmy.app/ (step 8, "Personal data (PII) and payment data")
 #
 # How to use
-#   1. Copy this file, betterleaks-pii-block.toml and betterleaks-pii-warn.toml to ci/pii/
-#      (keep the file names: the configs exclude themselves by name). For the optional
-#      Presidio job, also copy presidio_pii_scan.py and presidio-requirements.txt
+#   1. Copy this file, betterleaks-pii-block.toml, betterleaks-pii-warn.toml and
+#      pii-report-filter.awk to ci/pii/ (keep the path: the configs exclude themselves by it).
+#      For the optional Presidio job, also copy presidio_pii_scan.py and presidio-requirements.txt
 #   2. Include it from .gitlab-ci.yml:
 #        include:
 #          - local: ci/pii/gitlab-pii-scan.yml
 #      The jobs use the stage `test`. Change it if your pipeline has no such stage
 #   3. Replace every pinned version below with the current one: a release at least 7 days
 #      old and the image digest read from the registry (harden-ci, "Rules for specific
-#      recommendations"). The pins here were checked on 2026-11-30 and get old
+#      recommendations"). The pins here were checked on 2026-11-30 and get old. After a
+#      Betterleaks update run `betterleaks config check ci/pii/` again: for example
+#      v2.0.0-rc.10 turns on entropy checks by default
 #   4. Settings > Merge requests > "Pipelines must succeed", so that a failed pii-block job
 #      stops the merge
 #   5. For pii-history: Build > Pipeline schedules, for example once a week on the default branch
+#   6. Add ci/pii/ and .gitlab-ci.yml to CODEOWNERS and require a code owner approval for the
+#      default branch. The block job reads its config from the base of the merge request, so
+#      an MR cannot turn its own check green with a new exclusion. Change the config in its own MR
 #
 # Jobs
-#   pii-block    every MR: the commits of the MR with the strict profile, plus the files of
-#                the checked-out tree for database files. Fails the pipeline on a finding
-#   pii-warn     every MR: the same commits with the noisy profile. allow_failure for findings only
+#   pii-block    every MR: the commits and commit messages of the MR with the strict profile,
+#                plus the files of the checked-out tree for database files. Fails the pipeline on a finding
+#   pii-warn     every MR: the same commits with the noisy profile, plus the files of the
+#                checked-out tree for data exports. allow_failure for findings only
 #   pii-names    every MR, optional: Presidio NER for names and checksum-validated IDs in the
-#                added lines. Starts as allow_failure. Delete the job if you do not need it
+#                added lines. Fails on blocking findings, but starts as allow_failure. Delete
+#                the job if you do not need it
 #   pii-history  scheduled and manual pipelines: the full history and commit messages
 #
 # Safety
-#   - --redact replaces the found value. --jsonl --output - prints findings as JSON lines with
-#     the rule, file, line and commit, but without the text of the line: the human-readable
-#     output prints the whole line, and other personal data on that line would stay visible
+#   - --redact replaces the found value, but a finding still holds the full commit message
+#     (attributes."git.message"), the author's name and email and an unsalted hash of the value
+#     (match.fingerprint), which can be reversed for a card number. So Betterleaks writes the
+#     report to a file in /tmp with --silent, and pii-report-filter.awk prints only the rule,
+#     file, line, commit and resource. The image has no jq: the filter runs on busybox awk.
+#     Never print the report without the filter, and do not keep it as an artifact
 #   - $CI_MERGE_REQUEST_DIFF_BASE_SHA is set by GitLab, not by the MR author. No MR title,
 #     branch name or commit message is put into a command
-#   - the jobs do not use secrets and do not write anything
+#   - the jobs do not use secrets and do not write to the repository
 
 .pii-betterleaks:
   # The official Betterleaks image, see https://github.com/betterleaks/betterleaks. These configs need v2
@@ -41,6 +51,9 @@
   needs: []
   variables:
     GIT_DEPTH: "0"
+  before_script:
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - mkdir -p /tmp/pii
 
 pii-block:
   extends: .pii-betterleaks
@@ -49,32 +62,58 @@ pii-block:
   # Both scans run, then the job fails if either found something
   script:
     - |
+      # The config comes from the base of the MR. Only the first MR, which adds the config,
+      # is checked with its own copy
+      if git cat-file -e "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/betterleaks-pii-block.toml" 2>/dev/null; then
+        git show "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/betterleaks-pii-block.toml" > /tmp/pii/betterleaks-pii-block.toml
+      else
+        echo "WARNING: the base has no ci/pii/betterleaks-pii-block.toml yet, so the config of this MR is used. Review it with care"
+        cp ci/pii/betterleaks-pii-block.toml /tmp/pii/
+      fi
       rc=0
-      betterleaks git . --config ci/pii/betterleaks-pii-block.toml \
-        --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD" \
-        --redact --jsonl --output - --no-banner || rc=1
+      betterleaks git . --config /tmp/pii/betterleaks-pii-block.toml \
+        --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD" --include=commit-messages \
+        --redact --jsonl --silent --output /tmp/pii/commits.jsonl --no-banner || rc=1
+      awk -f ci/pii/pii-report-filter.awk /tmp/pii/commits.jsonl
       # In git mode Betterleaks reads text patches and skips binary files, so a binary
       # database file is found by a scan of the checked-out files
-      betterleaks fs . --config ci/pii/betterleaks-pii-block.toml \
+      betterleaks fs . --config /tmp/pii/betterleaks-pii-block.toml \
         --isolate-rule pii-database-file \
-        --redact --jsonl --output - --no-banner || rc=1
+        --redact --jsonl --silent --output /tmp/pii/files.jsonl --no-banner || rc=1
+      awk -f ci/pii/pii-report-filter.awk /tmp/pii/files.jsonl
       exit "$rc"
 
 pii-warn:
   extends: .pii-betterleaks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  # Exit code 3 means findings: the job shows a warning. Any other error still fails it
+  # Exit code 3 means findings: the job shows a warning. Any other error still fails it.
+  # The job ends with 3 if a scan found something and no scan failed, and with the error
+  # code if a scan failed
   allow_failure:
     exit_codes: [3]
   script:
-    - >
-      betterleaks git . --config ci/pii/betterleaks-pii-warn.toml
-      --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD"
-      --redact --jsonl --output - --no-banner --exit-code 3
+    - |
+      rc=0
+      betterleaks git . --config ci/pii/betterleaks-pii-warn.toml \
+        --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD" --include=commit-messages \
+        --redact --jsonl --silent --output /tmp/pii/warn.jsonl --no-banner --exit-code 3 || rc=$?
+      awk -f ci/pii/pii-report-filter.awk /tmp/pii/warn.jsonl
+      # Spreadsheets and columnar files (.xlsx, .ods, .parquet and others) are binary, and git
+      # mode skips them
+      rc2=0
+      betterleaks fs . --config ci/pii/betterleaks-pii-warn.toml \
+        --isolate-rule pii-data-export-file \
+        --redact --jsonl --silent --output /tmp/pii/exports.jsonl --no-banner --exit-code 3 || rc2=$?
+      awk -f ci/pii/pii-report-filter.awk /tmp/pii/exports.jsonl
+      for code in "$rc" "$rc2"; do
+        if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
+      done
+      if [ "$rc" -eq 3 ] || [ "$rc2" -eq 3 ]; then exit 3; fi
 
 pii-names:
-  # The full Python image is built on buildpack-deps and has git. The slim image does not
+  # The full Python image is built on buildpack-deps and has git. The slim image does not.
+  # The same Python version as the GitHub example
   image: python:3.12.15-trixie@sha256:0d0db5b17f11b1b7d1aafa74ceadaa64ba0944b267ff6fc22008a197acd6b9ad
   stage: test
   needs: []
@@ -88,7 +127,8 @@ pii-names:
   script:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - python -m venv /tmp/presidio
-    # Every package, transitive ones and the spaCy model included, is pinned by hash
+    # Every package, transitive ones and the spaCy model included, is pinned by hash.
+    # The lock is made for Linux x86_64: a runner on another platform needs its own lock
     - >
       /tmp/presidio/bin/python -m pip install --require-hashes --no-deps
       --only-binary=:all: -r ci/pii/presidio-requirements.txt
@@ -101,7 +141,6 @@ pii-history:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
   script:
-    - git config --global --add safe.directory "$CI_PROJECT_DIR"
     # The runner fetches the branch of the pipeline and the tags. Fetch the other branches too
     - >
       git fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'
@@ -110,8 +149,10 @@ pii-history:
       rc=0
       betterleaks git . --config ci/pii/betterleaks-pii-block.toml \
         --include=merges,commit-messages,tag-messages \
-        --redact --jsonl --output - --no-banner || rc=1
-      found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db|dump|bak|mdb|accdb)$' | sort -u || true)"
+        --redact --jsonl --silent --output /tmp/pii/history.jsonl --no-banner || rc=1
+      awk -f ci/pii/pii-report-filter.awk /tmp/pii/history.jsonl
+      # The same extensions as the rule pii-database-file
+      found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm)(-(wal|journal))?$' | sort -u || true)"
       if [ -n "$found" ]; then
         printf '%s\n' "$found"
         echo "ERROR: database files were committed at some point. Check what they hold"

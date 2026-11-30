@@ -18,8 +18,9 @@
 #      stops the merge
 #   5. For pii-history: Build > Pipeline schedules, for example once a week on the default branch
 #   6. Add ci/pii/ and .gitlab-ci.yml to CODEOWNERS and require a code owner approval for the
-#      default branch. The block job reads its config from the base of the merge request, so
-#      an MR cannot turn its own check green with a new exclusion. Change the config in its own MR
+#      default branch. The MR jobs read the block config and the report filter from the base of
+#      the MR, so an MR cannot turn its own check green with a new exclusion or print the raw
+#      report with a changed filter. Change these files in their own MR
 #
 # Jobs
 #   pii-block    every MR: the commits and commit messages of the MR with the strict profile,
@@ -53,7 +54,21 @@
     GIT_DEPTH: "0"
   before_script:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
-    - mkdir -p /tmp/pii
+    # In an MR pipeline the block config and the report filter come from the base of the MR, not
+    # from the MR. Only the first MR, which adds them, is checked with its own copy. Scheduled
+    # and manual pipelines use the files of their own branch
+    - |
+      mkdir -p /tmp/pii
+      for f in betterleaks-pii-block.toml pii-report-filter.awk; do
+        if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && git cat-file -e "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/$f" 2>/dev/null; then
+          git show "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/$f" > "/tmp/pii/$f"
+        else
+          if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+            echo "WARNING: the base has no ci/pii/$f yet, so the copy of this MR is used. Review it with care"
+          fi
+          cp "ci/pii/$f" /tmp/pii/
+        fi
+      done
 
 pii-block:
   extends: .pii-betterleaks
@@ -62,25 +77,18 @@ pii-block:
   # Both scans run, then the job fails if either found something
   script:
     - |
-      # The config comes from the base of the MR. Only the first MR, which adds the config,
-      # is checked with its own copy
-      if git cat-file -e "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/betterleaks-pii-block.toml" 2>/dev/null; then
-        git show "$CI_MERGE_REQUEST_DIFF_BASE_SHA:ci/pii/betterleaks-pii-block.toml" > /tmp/pii/betterleaks-pii-block.toml
-      else
-        echo "WARNING: the base has no ci/pii/betterleaks-pii-block.toml yet, so the config of this MR is used. Review it with care"
-        cp ci/pii/betterleaks-pii-block.toml /tmp/pii/
-      fi
+      # /tmp/pii holds the block config and the report filter from the base, see before_script
       rc=0
       betterleaks git . --config /tmp/pii/betterleaks-pii-block.toml \
         --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD" --include=commit-messages \
         --redact --jsonl --silent --output /tmp/pii/commits.jsonl --no-banner || rc=1
-      awk -f ci/pii/pii-report-filter.awk /tmp/pii/commits.jsonl
+      awk -f /tmp/pii/pii-report-filter.awk /tmp/pii/commits.jsonl
       # In git mode Betterleaks reads text patches and skips binary files, so a binary
       # database file is found by a scan of the checked-out files
       betterleaks fs . --config /tmp/pii/betterleaks-pii-block.toml \
         --isolate-rule pii-database-file \
         --redact --jsonl --silent --output /tmp/pii/files.jsonl --no-banner || rc=1
-      awk -f ci/pii/pii-report-filter.awk /tmp/pii/files.jsonl
+      awk -f /tmp/pii/pii-report-filter.awk /tmp/pii/files.jsonl
       exit "$rc"
 
 pii-warn:
@@ -98,14 +106,14 @@ pii-warn:
       betterleaks git . --config ci/pii/betterleaks-pii-warn.toml \
         --revision "$CI_MERGE_REQUEST_DIFF_BASE_SHA..HEAD" --include=commit-messages \
         --redact --jsonl --silent --output /tmp/pii/warn.jsonl --no-banner --exit-code 3 || rc=$?
-      awk -f ci/pii/pii-report-filter.awk /tmp/pii/warn.jsonl
+      awk -f /tmp/pii/pii-report-filter.awk /tmp/pii/warn.jsonl
       # Spreadsheets and columnar files (.xlsx, .ods, .parquet and others) are binary, and git
       # mode skips them
       rc2=0
       betterleaks fs . --config ci/pii/betterleaks-pii-warn.toml \
         --isolate-rule pii-data-export-file \
         --redact --jsonl --silent --output /tmp/pii/exports.jsonl --no-banner --exit-code 3 || rc2=$?
-      awk -f ci/pii/pii-report-filter.awk /tmp/pii/exports.jsonl
+      awk -f /tmp/pii/pii-report-filter.awk /tmp/pii/exports.jsonl
       for code in "$rc" "$rc2"; do
         if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
       done
@@ -150,7 +158,7 @@ pii-history:
       betterleaks git . --config ci/pii/betterleaks-pii-block.toml \
         --include=merges,commit-messages,tag-messages \
         --redact --jsonl --silent --output /tmp/pii/history.jsonl --no-banner || rc=1
-      awk -f ci/pii/pii-report-filter.awk /tmp/pii/history.jsonl
+      awk -f /tmp/pii/pii-report-filter.awk /tmp/pii/history.jsonl
       # The same extensions as the rule pii-database-file
       found="$(git log --all --diff-filter=A --name-only --format= | grep -Ei '\.(sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm)(-(wal|journal))?$' | sort -u || true)"
       if [ -n "$found" ]; then

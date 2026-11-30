@@ -16,8 +16,9 @@
 #      card numbers and IDs with a valid checksum and warns about names, emails and phone
 #      numbers. Do not make it required until its findings are tuned
 #   5. Add ci/pii/ and this workflow file to CODEOWNERS and require a review from code
-#      owners. The block job reads its config from the base branch, so a pull request cannot
-#      turn its own check green with a new exclusion. Change the config in its own pull request
+#      owners. The PR jobs read the block config and the report filter from the base branch,
+#      so a pull request cannot turn its own check green with a new exclusion or print the raw
+#      report with a changed filter. Change these files in their own pull request
 #
 # Jobs
 #   pii-block    every PR: the commits and commit messages of the PR with the strict profile,
@@ -79,19 +80,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The config comes from the base branch, not from the pull request. Only the first pull
-      # request, which adds the config, is checked with its own copy
-      - name: Take the block config from the base branch
+      # The block config and the report filter come from the base branch, not from the pull request. Only the first pull
+      # request, which adds them, is checked with its own copy
+      - name: Take the block config and the report filter from the base branch
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/pii"
-          if git cat-file -e "$BASE_SHA:ci/pii/betterleaks-pii-block.toml" 2>/dev/null; then
-            git show "$BASE_SHA:ci/pii/betterleaks-pii-block.toml" > "$RUNNER_TEMP/pii/betterleaks-pii-block.toml"
-          else
-            echo "::warning title=PII config of this pull request::The base branch has no ci/pii/betterleaks-pii-block.toml yet, so the config of this pull request is used. Review it with care"
-            cp ci/pii/betterleaks-pii-block.toml "$RUNNER_TEMP/pii/"
-          fi
+          for f in betterleaks-pii-block.toml pii-report-filter.awk; do
+            if git cat-file -e "$BASE_SHA:ci/pii/$f" 2>/dev/null; then
+              git show "$BASE_SHA:ci/pii/$f" > "$RUNNER_TEMP/pii/$f"
+            else
+              echo "::warning title=PII scan files of this pull request::The base branch has no ci/pii/$f yet, so the copy of this pull request is used. Review it with care"
+              cp "ci/pii/$f" "$RUNNER_TEMP/pii/"
+            fi
+          done
 
       - name: Scan the commits and commit messages of this pull request
         env:
@@ -101,7 +104,7 @@ jobs:
           git /repo --config /cfg/betterleaks-pii-block.toml
           --revision "$BASE_SHA..HEAD" --include=commit-messages
           --redact --jsonl --output - --no-banner
-          | awk -f ci/pii/pii-report-filter.awk
+          | awk -f "$RUNNER_TEMP/pii/pii-report-filter.awk"
 
       # In git mode Betterleaks reads text patches and skips binary files, so a binary
       # database file is found by a scan of the checked-out files
@@ -112,7 +115,7 @@ jobs:
           fs /repo --config /cfg/betterleaks-pii-block.toml
           --isolate-rule pii-database-file
           --redact --jsonl --output - --no-banner
-          | awk -f ci/pii/pii-report-filter.awk
+          | awk -f "$RUNNER_TEMP/pii/pii-report-filter.awk"
 
   pii-warn:
     name: PII (warn)
@@ -125,6 +128,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The report filter come from the base branch, not from the pull request. Only the first pull
+      # request, which adds them, is checked with its own copy
+      - name: Take the report filter from the base branch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pii"
+          for f in pii-report-filter.awk; do
+            if git cat-file -e "$BASE_SHA:ci/pii/$f" 2>/dev/null; then
+              git show "$BASE_SHA:ci/pii/$f" > "$RUNNER_TEMP/pii/$f"
+            else
+              echo "::warning title=PII scan files of this pull request::The base branch has no ci/pii/$f yet, so the copy of this pull request is used. Review it with care"
+              cp "ci/pii/$f" "$RUNNER_TEMP/pii/"
+            fi
+          done
+
       # Exit code 3 means findings: show a warning and pass. Any other error still fails the job
       - name: Scan the commits of this pull request with the warn profile
         env:
@@ -135,7 +154,7 @@ jobs:
             git /repo --config /repo/ci/pii/betterleaks-pii-warn.toml \
             --revision "$BASE_SHA..HEAD" --include=commit-messages \
             --redact --jsonl --output - --no-banner --exit-code 3 \
-            | awk -f ci/pii/pii-report-filter.awk
+            | awk -f "$RUNNER_TEMP/pii/pii-report-filter.awk"
           rc=$?
           if [ "$rc" -eq 3 ]; then
             echo "::warning title=Possible personal data::The warn profile found possible personal data. Values are redacted. See the rule, file and line in the log of this step"
@@ -153,7 +172,7 @@ jobs:
             fs /repo --config /repo/ci/pii/betterleaks-pii-warn.toml \
             --isolate-rule pii-data-export-file \
             --redact --jsonl --output - --no-banner --exit-code 3 \
-            | awk -f ci/pii/pii-report-filter.awk
+            | awk -f "$RUNNER_TEMP/pii/pii-report-filter.awk"
           rc=$?
           if [ "$rc" -eq 3 ]; then
             echo "::warning title=Data exports in the repository::Check that these files hold synthetic data only. See the files in the log of this step"

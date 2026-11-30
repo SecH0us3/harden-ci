@@ -387,11 +387,13 @@ filter = '''
 let d = finding.secret;
 let n = len(d);
 let luhn = reduce(0..(n - 1), #acc + (let x = int(d[n - 1 - #:n - #]) * (# % 2 == 1 ? 2 : 1); x > 9 ? x - 9 : x), 0);
-// The block profile reports it when a card keyword comes before the number (rule pci-card-number-in-context)
-matchesAny(finding.line, [`(?i)(?:card|(?:\b|_)pan(?:\b|_)|visa|mastercard|amex|credit|debit|(?:\b|_)cc_?num|(?:\b|_)ccn\b)[^0-9\n]{0,40}\d{12,19}\b`]) ||
-// Record IDs, timestamps and snowflake IDs. Timestamps in seconds, milliseconds and
-// nanoseconds and the usual snowflake IDs start with 1, which no card network uses
-matchesAny(finding.line, [`(?i)(?:\b|_)(?:id|uuid|guid|timestamp|epoch|ts|snowflake|nonce|trace(?:_?id)?|span(?:_?id)?|seq(?:uence)?|offset|nanos|millis|micros)["']?\s*[:=]`]) ||
+// Both exclusions below are tied to this number: d holds digits only, so it is safe in a regex.
+// Another key or keyword elsewhere on the line does not hide the number.
+// The block profile reports it when a card keyword comes right before it (rule pci-card-number-in-context)
+matchesAny(finding.line, [`(?i)(?:card|(?:\b|_)pan(?:\b|_)|visa|mastercard|amex|credit|debit|(?:\b|_)cc_?num|(?:\b|_)ccn\b)[^0-9\n]{0,40}` + d + `\b`]) ||
+// The value of an ID, timestamp or offset key. Timestamps in seconds, milliseconds and
+// nanoseconds and the usual snowflake IDs also start with 1, which no card network uses
+matchesAny(finding.line, [`(?i)(?:\b|_)(?:id|uuid|guid|timestamp|epoch|ts|snowflake|nonce|trace(?:_?id)?|span(?:_?id)?|seq(?:uence)?|offset|nanos|millis|micros)["']?\s*[:=]\s*["']?` + d + `\b`]) ||
 luhn % 10 != 0 ||
 // The same card networks as in the block profile
 !matchesAny(d, [
@@ -422,6 +424,31 @@ expect = [{ secret = "4916194875749117" }]
 [[rules.tests]]
 name = "log line"
 input = "payment accepted 5398862527601894 amount=10.00"
+expect = [{ secret = "5398862527601894" }]
+
+[[rules.tests]]
+name = "another key on the line is an id"
+input = '{"id":17,"number":"4916104080308369"}'
+expect = [{ secret = "4916104080308369" }]
+
+[[rules.tests]]
+name = "logfmt with a timestamp key"
+input = "ts=2026-11-30T10:00:00Z level=info number=4916194875749117"
+expect = [{ secret = "4916194875749117" }]
+
+[[rules.tests]]
+name = "minified export array"
+input = '[{"id":1,"n":"5398862527601894"},{"id":2,"n":"4916194875749117"}]'
+expect = [{ secret = "5398862527601894" }, { secret = "4916194875749117" }]
+
+[[rules.tests]]
+name = "an id before the number"
+input = "user_id=42 paid with 4916194875749117"
+expect = [{ secret = "4916194875749117" }]
+
+[[rules.tests]]
+name = "a card keyword before another number"
+input = "credit_limit: 500000000000, number: 5398862527601894"
 expect = [{ secret = "5398862527601894" }]
 
 [[rules.tests]]

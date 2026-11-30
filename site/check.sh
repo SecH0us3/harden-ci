@@ -75,9 +75,18 @@ docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
   config check /repo/examples/pii || fail 'betterleaks config check failed for examples/pii'
 
 # The repository and the built site hold no personal data by the block profile. The examples use synthetic values only
+# The report goes through the filter, as in the CI examples, so that a finding does not put
+# personal data into the log of this check
+SELF_SCAN="$(mktemp)"
+set +e
 docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
   fs /repo --config /repo/examples/pii/betterleaks-pii-block.toml --redact --jsonl --output - --no-banner \
-  || fail 'the PII block profile found something in the repository or in _site'
+  > "$SELF_SCAN"
+rc=$?
+set -e
+awk -f examples/pii/pii-report-filter.awk "$SELF_SCAN"
+rm -f "$SELF_SCAN"
+[ "$rc" = 0 ] || fail 'the PII block profile found something in the repository or in _site'
 
 # The list of database file extensions is the same in the rule, in both prefilters and in both history audits
 DB_EXTENSIONS='sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm'

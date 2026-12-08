@@ -65,58 +65,57 @@ done
 
 # In the examples every action is pinned by a full commit SHA with the version in a comment, and every image by digest
 if grep -nE '^[[:space:]-]*uses: ' examples/pii/*.yml | grep -vE 'uses: [^[:space:]]+@[0-9a-f]{40} # v'; then fail 'an action in examples/pii is not pinned by a commit SHA'; fi
-if grep -noE '(image|name|BETTERLEAKS_IMAGE): [^[:space:]"]+' examples/pii/*.yml | grep -E ': [a-z0-9.-]+[/:]' | grep -vE '@sha256:[0-9a-f]{64}$'; then fail 'an image in examples/pii is not pinned by digest'; fi
+if grep -noE '(image|name): [^[:space:]"]+' examples/pii/*.yml | grep -E ': [a-z0-9.-]+[/:]' | grep -vE '@sha256:[0-9a-f]{64}$'; then fail 'an image in examples/pii is not pinned by digest'; fi
 
-# The example configs compile and their rule tests pass, with the Betterleaks image that the examples pin
-BETTERLEAKS_IMAGE="$(sed -n 's/^  BETTERLEAKS_IMAGE: //p' examples/pii/github-pii-scan.yml)"
-[ -n "$BETTERLEAKS_IMAGE" ] || fail 'no BETTERLEAKS_IMAGE in examples/pii/github-pii-scan.yml'
-grep -qF "name: $BETTERLEAKS_IMAGE" examples/pii/gitlab-pii-scan.yml || fail 'the GitHub and GitLab examples pin different Betterleaks images'
-docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
-  config check /repo/examples/pii || fail 'betterleaks config check failed for examples/pii'
+# Both examples pin the same veripii release
+pin() { sed -n "s/^ *$1: *//p" "examples/pii/$2-pii-scan.yml"; }
+VERIPII_VERSION="$(pin VERIPII_VERSION github)"
+VERIPII_SHA256="$(pin VERIPII_SHA256 github)"
+GIT_IMAGE="$(pin name gitlab)"
+[ -n "$VERIPII_VERSION" ] && [ -n "$VERIPII_SHA256" ] && [ -n "$GIT_IMAGE" ] || fail 'a pin is missing in examples/pii'
+[ "$(pin VERIPII_VERSION gitlab)" = "$VERIPII_VERSION" ] && [ "$(pin VERIPII_SHA256 gitlab)" = "$VERIPII_SHA256" ] \
+  || fail 'the GitHub and GitLab examples pin different veripii releases'
 
-# The repository and the built site hold no personal data by the block profile. The examples use synthetic values only
-# The report goes through the filter, as in the CI examples, so that a finding does not put
-# personal data into the log of this check
-SELF_SCAN="$(mktemp)"
-set +e
-docker run --rm --network none -v "$PWD:/repo:ro" "$BETTERLEAKS_IMAGE" \
-  fs /repo --config /repo/examples/pii/betterleaks-pii-block.toml --redact --jsonl --output - --no-banner \
-  > "$SELF_SCAN"
-rc=$?
-set -e
-awk -f examples/pii/pii-report-filter.awk "$SELF_SCAN"
-rm -f "$SELF_SCAN"
-[ "$rc" = 0 ] || fail 'the PII block profile found something in the repository or in _site'
+# The pinned release is downloaded and checked as in the examples. Then
+# - the repository and the built site hold no personal data that veripii blocks
+# - a card number in a commit message and in a removed file is found, and the output holds
+#   neither the number, nor the message, nor the author
+# - a veripii.toml in the repository does not apply when --config names another file
+# The numbers are put together at run time, so that this file holds no card number itself
+docker run --rm --platform linux/amd64 -v "$PWD:/repo:ro" \
+  -e VERIPII_VERSION="$VERIPII_VERSION" -e VERIPII_SHA256="$VERIPII_SHA256" \
+  --entrypoint sh "$GIT_IMAGE" -euc '
+  fail() { echo "check failed: $1" >&2; exit 1; }
+  pkg="veripii-$VERIPII_VERSION-x86_64-unknown-linux-musl"
+  cd /tmp
+  wget -q "https://github.com/SecH0us3/veripii/releases/download/$VERIPII_VERSION/$pkg.tar.gz"
+  echo "$VERIPII_SHA256  $pkg.tar.gz" | sha256sum -c -
+  tar -xzf "$pkg.tar.gz"
+  v="/tmp/$pkg/veripii"
+  : > empty.toml
 
-# The list of database file extensions is the same in the rule, in both prefilters and in both history audits
-DB_EXTENSIONS='sqlite3?|db3?|s3db|sl3|dump|dmp|bak|backup|pgdump|mdb|accdb|mdf|ldf|ibd|realm'
-[ "$(grep -cF "$DB_EXTENSIONS" examples/pii/betterleaks-pii-block.toml)" = 2 ] || fail 'pii-database-file and the prefilter of the block profile list different database file extensions'
-for path in examples/pii/betterleaks-pii-warn.toml examples/pii/github-pii-scan.yml examples/pii/gitlab-pii-scan.yml; do
-  grep -qF "$DB_EXTENSIONS" "$path" || fail "$path lists other database file extensions than pii-database-file"
-done
+  "$v" --config empty.toml --quiet --no-ai scan fs /repo || fail "veripii found personal data in the repository"
+  "$v" --config empty.toml --quiet --no-ai scan fs /repo/_site || fail "veripii found personal data in _site"
 
-# The report filter removes the commit message, the author and the hash of the value. A temporary
-# repository gets a commit with a card number in its message and another one in a file. The numbers
-# are put together at run time, so that this file holds no card number itself
-PII_TEST="$(mktemp -d)"
-git init -q "$PII_TEST/repo"
-printf 'card = "4916 1948 7574 %s"\n' 9117 > "$PII_TEST/repo/pay.txt"
-git -C "$PII_TEST/repo" add pay.txt
-git -C "$PII_TEST/repo" -c user.name='Pii Author' -c user.email=pii-author@example.invalid -c commit.gpgsign=false \
-  commit -q -m "refund 4532 0151 1283 $(printf 0366) for Pii Customer"
-set +e
-docker run --rm --network none -v "$PII_TEST/repo:/t:ro" -v "$PWD/examples/pii:/cfg:ro" "$BETTERLEAKS_IMAGE" \
-  git /t --config /cfg/betterleaks-pii-block.toml --include=commit-messages --redact --jsonl --output - --no-banner \
-  2>/dev/null > "$PII_TEST/raw.jsonl"
-rc=$?
-set -e
-[ "$rc" = 1 ] || fail "the report filter test expected exit code 1 from Betterleaks, got $rc"
-awk -f examples/pii/pii-report-filter.awk "$PII_TEST/raw.jsonl" > "$PII_TEST/filtered.jsonl"
-[ "$(grep -c '"rule_id":"pci-card-number"' "$PII_TEST/filtered.jsonl")" = 2 ] || fail 'the report filter test expected two card number findings'
-grep -q '"path":"pay.txt"' "$PII_TEST/filtered.jsonl" || fail 'the report filter dropped the path of a finding'
-if grep -qE '4532 0151|1283 0366|7574 9117|Pii |pii-author|author|fingerprint|git\.message' "$PII_TEST/filtered.jsonl"; then
-  fail 'the report filter lets a commit message, an author or a hash through'
-fi
-rm -rf "$PII_TEST"
+  git init -q t
+  cd t
+  git config user.name "Pii Author"
+  git config user.email pii-author@example.invalid
+  git commit -q --allow-empty -m base
+  base="$(git rev-parse HEAD)"
+  printf "card = \"4916 1948 7574 %s\"\n" 9117 > pay.txt
+  git add pay.txt
+  git commit -q -m "refund 4532 0151 1283 $(printf 0366) for Pii Customer"
+  git rm -q pay.txt
+  git commit -q -m remove
+  printf "[scan]\nexclude_paths = [\"**\"]\n" > veripii.toml
+  rc=0
+  "$v" --config /tmp/empty.toml --quiet --no-ai scan git --base "$base" --head HEAD > /tmp/out || rc=$?
+  [ "$rc" = 1 ] || fail "expected exit code 1 from veripii, got $rc"
+  [ "$(grep -c "pci.pan" /tmp/out)" = 2 ] || fail "expected two card number findings"
+  if grep -qE "4532 0151|1283 0366|7574 9117|Pii |pii-author|refund" /tmp/out; then
+    fail "the veripii output holds a value, a commit message or an author"
+  fi
+' || fail 'the veripii checks failed'
 
 echo 'all checks passed'

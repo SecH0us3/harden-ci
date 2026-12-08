@@ -34,7 +34,7 @@ cp README.md _site/index.md
 cp README.md _site/llms-full.txt
 
 # Example files that the README tells agents to copy, published as they are
-EXAMPLE_FILES='betterleaks-pii-block.toml betterleaks-pii-warn.toml github-pii-scan.yml gitlab-pii-scan.yml pii-report-filter.awk presidio_pii_scan.py presidio-requirements.in presidio-requirements.txt'
+EXAMPLE_FILES='github-pii-scan.yml gitlab-pii-scan.yml'
 mkdir -p _site/examples/pii
 for f in $EXAMPLE_FILES; do
   cp "examples/pii/$f" "_site/examples/pii/$f"

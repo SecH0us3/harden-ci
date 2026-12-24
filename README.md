@@ -306,6 +306,13 @@ The same settings on other platforms:
 - **Azure DevOps:** Branch policies: "Require a minimum number of reviewers", turn off "Allow requestors to approve their own changes", "When new changes are pushed: Reset all code reviewer votes"
 - **Bitbucket:** Branch restrictions and Merge checks: a minimum number of approvals, "Reset approvals when the source branch is modified"
 
+**Limit how many branches and tags can be updated in a single push (low priority)**
+
+Suggest this setting to the user, explain the tradeoff, and leave the decision to them. It is a safety guardrail against accidental bulk pushes like `git push --mirror`, `git push --all --force` or `git push --tags`. One bad push can overwrite or delete dozens of unprotected branches and tags and trigger a wave of CI runs. An attacker with a stolen token can still push in batches or delete branches through the API. Because of that, this setting does not replace branch and tag protection. Warn the user that the limit can block legitimate bulk pushes during an initial migration, mirroring, or a monorepo release that pushes many tags at once
+
+- **GitHub:** `Settings -> General -> Pushes -> Limit how many branches and tags can be updated in a single push` (public preview). It is off by default. GitHub recommends `5`. The minimum is `2`, because renaming a branch updates two refs (deleting the old one and creating the new one). When enabled, it also blocks `git push --mirror` completely
+- **GitLab:** there is no built-in per-push ref limit. Combine Protected branches and tags with `Push Rules -> Do not allow users to remove Git tags with git push` (requires the Premium or Ultimate plan) to block bulk tag deletion. A hard ref-count limit requires a custom server-side `pre-receive` hook on Self-Managed
+
 These settings are stored on the platform, not in the repository. If you could not read them, do not assume they are on. Follow rule 4 of the "How to work" section. You may change them only in the fixing stage and only when the user directly asks
 
 ### Personal repository (one developer)

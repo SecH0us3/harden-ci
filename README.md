@@ -278,15 +278,27 @@ If signing is not set up, in the fix plan first suggest setting up signing for a
 
 A missing requirement from 1-7 is a high priority finding. Release tags must also be protected if tags trigger a release, publish or deployment. Otherwise anyone with write access can push or move a tag to an unreviewed commit and trigger the pipeline without touching the main branch. Protect release tag patterns with platform rulesets or protected tags so that only the release process can create them, and forbid deleting or moving existing tags. Missing tag protection for release tags is a high priority finding. In addition, with low priority: `CODEOWNERS` with required review by code owners, and resolving all discussions before the merge
 
+**Release immutability (low priority, if the repository publishes releases and release assets).** Suggest this to the user to consider, explain briefly what it protects against and how it affects the pipeline, and leave the decision to the user:
+
+- **What it protects against:** post-publication asset tampering (without it, an attacker with write access or a stolen token can swap binaries, archives or checksum files in a published release without touching git history or tags) and tag moving or reuse (once an immutable release is published, the tag stays bound to its commit and cannot be reused even after the release is deleted). On GitHub, publishing an immutable release also creates a verifiable cryptographic attestation (Sigstore release attestation) for the release and its assets
+- **CI/CD impact:** after publication, assets cannot be added, changed or deleted (only the title, release notes, pre-release and latest flags remain editable). Multi-job release pipelines where one job publishes a release and another uploads more files later will break - switch them to creating a draft release, uploading all assets to it and publishing as the final step
+- **GitHub:** `Settings -> Releases -> Enable release immutability` (at repository or organization level)
+- **GitLab:** there is no single "immutable releases" toggle like on GitHub. Suggest that the user consider a fitting combination and decide which ones to turn on:
+  - **Protected tags** (`Settings -> Repository -> Protected tags`) - prevent moving or deleting release tags (in GitLab, deleting a tag also deletes the linked release)
+  - **Protected packages** (`Settings -> Packages and registries -> Protected packages`) - prevent overwriting or deleting published versions in GitLab Package Registry
+  - **Immutable container tags** (`Settings -> Packages and registries -> Container registry`, paid plan) - for container images
+  - **Release Evidence** - an immutable snapshot of metadata, the tag and linked packages at release creation time (an audit record; by itself it does not block editing release links)
+
 How to check on GitHub:
 
 ```bash
 gh api repos/{owner}/{repo}/rulesets
 gh api repos/{owner}/{repo}/rules/branches/<main-branch>
 gh api repos/{owner}/{repo}/branches/<main-branch>/protection
+gh api repos/{owner}/{repo}/immutable-releases
 ```
 
-In the response look for: `required_approving_review_count >= 1`, `dismiss_stale_reviews: true` (in rulesets: `dismiss_stale_reviews_on_push`), `require_last_push_approval: true`, `enforce_admins`, `required_status_checks`, `allow_force_pushes: false`, `required_signatures` turned on, an empty bypass list (`bypass_actors`), and tag rulesets when tags trigger releases
+In the response look for: `required_approving_review_count >= 1`, `dismiss_stale_reviews: true` (in rulesets: `dismiss_stale_reviews_on_push`), `require_last_push_approval: true`, `enforce_admins`, `required_status_checks`, `allow_force_pushes: false`, `required_signatures` turned on, an empty bypass list (`bypass_actors`), and tag rulesets when tags trigger releases. For `/immutable-releases`, `200` with `"enabled": true` means release immutability is on, and `404` means it is off
 
 The same settings on other platforms:
 

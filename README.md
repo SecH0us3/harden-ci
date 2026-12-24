@@ -280,14 +280,15 @@ A missing requirement from 1-7 is a high priority finding. Release tags must als
 
 **Release immutability (low priority, if the repository publishes releases and release assets).** Suggest this to the user to consider, explain briefly what it protects against and how it affects the pipeline, and leave the decision to the user:
 
-- **What it protects against:** post-publication asset tampering (without it, an attacker with write access or a stolen token can swap binaries, archives or checksum files in a published release without touching git history or tags) and tag moving or reuse (once an immutable release is published, the tag stays bound to its commit and cannot be reused even after the release is deleted). On GitHub, publishing an immutable release also creates a verifiable cryptographic attestation (Sigstore release attestation) for the release and its assets
+- **What it protects against:** post-publication asset tampering and tag moving or reuse. Without it, an attacker with write access or a stolen token can swap binaries, archives or checksum files in a published release without touching git history or tags. Once an immutable release is published, the tag stays bound to its commit and cannot be reused even after the release is deleted. On GitHub, publishing an immutable release also creates a verifiable release attestation for the release and its assets that you can check with `gh release verify`
+- **Scope:** release immutability applies only to future releases. Previously published releases stay mutable, so tell the user about this and do not mark old releases as protected
 - **CI/CD impact:** after publication, assets cannot be added, changed or deleted (only the title, release notes, pre-release and latest flags remain editable). Multi-job release pipelines where one job publishes a release and another uploads more files later will break - switch them to creating a draft release, uploading all assets to it and publishing as the final step
-- **GitHub:** `Settings -> Releases -> Enable release immutability` (at repository or organization level)
+- **GitHub:** `Settings -> General -> Releases -> Enable release immutability` at repository level, or `Settings -> Repository -> General -> Releases` at organization level to set the policy for all or selected repositories
 - **GitLab:** there is no single "immutable releases" toggle like on GitHub. Suggest that the user consider a fitting combination and decide which ones to turn on:
   - **Protected tags** (`Settings -> Repository -> Protected tags`) - prevent moving or deleting release tags (in GitLab, deleting a tag also deletes the linked release)
   - **Protected packages** (`Settings -> Packages and registries -> Protected packages`) - prevent overwriting or deleting published versions in GitLab Package Registry
-  - **Immutable container tags** (`Settings -> Packages and registries -> Container registry`, paid plan) - for container images
-  - **Release Evidence** - an immutable snapshot of metadata, the tag and linked packages at release creation time (an audit record; by itself it does not block editing release links)
+  - **Immutable container tags** (`Settings -> Packages and registries -> Container registry -> Protected container tags -> Add protection rule -> Protection type: Immutable`, Ultimate plan) - for container images
+  - **Release Evidence** - an immutable snapshot of metadata, the tag and linked packages at release creation time (an audit record; by itself it does not block editing release links). On GitLab Self-Managed and Dedicated, Release Evidence is available on the Premium and Ultimate plans, and report artifacts require Ultimate
 
 How to check on GitHub:
 
